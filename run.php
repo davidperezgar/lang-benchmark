@@ -1,0 +1,623 @@
+<?php
+/**
+ * Runs the read and write cases against the current benchmark database.
+ *
+ * Usage (see run.sh):
+ *   BENCH_DB=bench_100k_lang BENCH_MODEL=lang BENCH_CACHE=none BENCH_OUT=results.jsonl \
+ *     wp eval-file run.php
+ *
+ * BENCH_MODEL: mono | lang | taxonomy | table (see generate.php). Lang must be
+ *              active for `lang` only.
+ * BENCH_CACHE: none  -> no persistent object cache; the object cache is
+ *                       flushed before every run (a cold request).
+ *              redis -> Redis drop-in installed; the cache is primed once and
+ *                       every run starts with an empty runtime cache, so reads
+ *                       come from Redis (a later request on a warm site).
+ *
+ * Every line written to BENCH_OUT is one measurement, as JSON.
+ *
+ * @package Lang
+ */
+
+// phpcs:disable -- Benchmark script, not loaded by the plugin.
+
+global $wpdb;
+
+$model = getenv( 'BENCH_MODEL' );
+$cache = getenv( 'BENCH_CACHE' ) ?: 'none';
+$runs  = (int) ( getenv( 'BENCH_RUNS' ) ?: 15 );
+
+if ( 'redis' === $cache && ! wp_using_ext_object_cache() ) {
+	WP_CLI::error( 'BENCH_CACHE=redis but no persistent object cache is active.' );
+}
+if ( ( 'lang' === $model ) !== function_exists( 'lang_get_languages' ) ) {
+	WP_CLI::error( 'Lang must be active for the lang model only.' );
+}
+
+$languages = array_merge( array( 'en_US' ), (array) get_option( 'lang_languages', array() ) );
+$default   = $languages[0];
+$locale    = $languages[1]; // A non-default language.
+$last      = $languages[ count( $languages ) - 1 ];
+$n_posts   = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_type IN ('post','page')" );
+
+// ---------------------------------------------------------------------------
+// Taxonomy and custom-table models. Each is written the way a careful plugin
+// would: batch loading in loops, object cache where it is cheap to add.
+// ---------------------------------------------------------------------------
+
+if ( 'taxonomy' === $model ) {
+	foreach ( array( 'wp_language', 'wp_translation_group' ) as $taxonomy ) {
+		register_taxonomy(
+			$taxonomy,
+			array( 'post', 'page' ),
+			array(
+				'public'       => false,
+				'rewrite'      => false,
+				'query_var'    => false,
+				'hierarchical' => false,
+			)
+		);
+	}
+}
+
+if ( 'table' === $model ) {
+	add_filter(
+		'posts_join',
+		static function ( $join, $query ) use ( $wpdb ) {
+			if ( $query->get( 'bench_locale' ) ) {
+				$join .= " INNER JOIN {$wpdb->prefix}translations bench_t ON bench_t.element_id = {$wpdb->posts}.ID AND bench_t.element_type = CONCAT('post_', {$wpdb->posts}.post_type)";
+			}
+			return $join;
+		},
+		10,
+		2
+	);
+	add_filter(
+		'posts_where',
+		static function ( $where, $query ) use ( $wpdb ) {
+			if ( $query->get( 'bench_locale' ) ) {
+				$where .= $wpdb->prepare( ' AND bench_t.locale = %s', $query->get( 'bench_locale' ) );
+			}
+			return $where;
+		},
+		10,
+		2
+	);
+}
+
+/**
+ * Adds the language filter of the current model to WP_Query args.
+ */
+function bench_lang_args( array $args, $locale ) {
+	switch ( getenv( 'BENCH_MODEL' ) ) {
+		case 'lang':
+			$args['lang'] = $locale;
+			break;
+		case 'taxonomy':
+			$args['tax_query']   = $args['tax_query'] ?? array();
+			$args['tax_query'][] = array(
+				'taxonomy' => 'wp_language',
+				'field'    => 'slug',
+				'terms'    => strtolower( $locale ),
+			);
+			break;
+		case 'table':
+			$args['bench_locale'] = $locale;
+			break;
+	}
+	return $args;
+}
+
+/**
+ * Language of a post in the current model.
+ */
+function bench_post_language( $post_id ) {
+	switch ( getenv( 'BENCH_MODEL' ) ) {
+		case 'lang':
+			return lang_get_post_language( $post_id );
+		case 'taxonomy':
+			$terms = get_the_terms( $post_id, 'wp_language' );
+			return $terms ? $terms[0]->name : '';
+		case 'table':
+			return bench_table_rows( array( $post_id ) )[ $post_id ]['locale'] ?? '';
+	}
+	return '';
+}
+
+/**
+ * Custom-table model: rows of the posts and of their translations, keyed by
+ * post ID. One query for any number of posts.
+ */
+function bench_table_rows( array $ids ) {
+	global $wpdb;
+	static $rows = array();
+
+	$key     = wp_cache_get_last_changed( 'posts' );
+	$missing = array();
+	foreach ( $ids as $id ) {
+		$cached = wp_cache_get( "$id:$key", 'bench_translations' );
+		if ( false === $cached ) {
+			$missing[] = (int) $id;
+		} else {
+			$rows[ $id ] = $cached;
+		}
+	}
+
+	if ( $missing ) {
+		$results = $wpdb->get_results(
+			"SELECT a.element_id AS source, b.element_id, b.locale FROM {$wpdb->prefix}translations a
+			JOIN {$wpdb->prefix}translations b ON b.group_id = a.group_id
+			WHERE a.element_type IN ('post_post','post_page') AND a.element_id IN (" . implode( ',', $missing ) . ')'
+		);
+		$found = array();
+		foreach ( $results as $r ) {
+			$found[ $r->source ]['translations'][ $r->locale ] = (int) $r->element_id;
+			if ( (int) $r->source === (int) $r->element_id ) {
+				$found[ $r->source ]['locale'] = $r->locale;
+			}
+		}
+		foreach ( $missing as $id ) {
+			$rows[ $id ] = $found[ $id ] ?? array( 'locale' => '', 'translations' => array() );
+			wp_cache_set( "$id:$key", $rows[ $id ], 'bench_translations' );
+		}
+	}
+
+	return array_intersect_key( $rows, array_flip( $ids ) );
+}
+
+/**
+ * Taxonomy model: loads the translations of many posts with a fixed number of
+ * queries (group members, then their posts and terms).
+ */
+function bench_taxonomy_prime( array $ids ) {
+	global $wpdb;
+
+	update_object_term_cache( $ids, 'post' );
+
+	$groups = array();
+	foreach ( $ids as $id ) {
+		$terms = get_the_terms( $id, 'wp_translation_group' );
+		if ( $terms ) {
+			$groups[] = (int) $terms[0]->term_taxonomy_id;
+		}
+	}
+	if ( ! $groups ) {
+		return;
+	}
+
+	$key     = 'members:' . md5( implode( ',', $groups ) ) . ':' . wp_cache_get_last_changed( 'terms' );
+	$members = wp_cache_get( $key, 'bench_translations' );
+	if ( false === $members ) {
+		$members = $wpdb->get_results( "SELECT object_id, term_taxonomy_id FROM {$wpdb->term_relationships} WHERE term_taxonomy_id IN (" . implode( ',', array_unique( $groups ) ) . ')' );
+		wp_cache_set( $key, $members, 'bench_translations' );
+	}
+
+	$by_group = array();
+	foreach ( $members as $row ) {
+		$by_group[ $row->term_taxonomy_id ][] = (int) $row->object_id;
+	}
+	$GLOBALS['bench_taxonomy_groups'] = $by_group + ( $GLOBALS['bench_taxonomy_groups'] ?? array() );
+
+	_prime_post_caches( array_merge( ...array_values( $by_group ) ), true, false );
+}
+
+/**
+ * Translations of a post in the current model, keyed by locale.
+ */
+function bench_translations( $post_id ) {
+	switch ( getenv( 'BENCH_MODEL' ) ) {
+		case 'lang':
+			return lang_get_post_translations( $post_id );
+
+		case 'taxonomy':
+			$terms = get_the_terms( $post_id, 'wp_translation_group' );
+			if ( ! $terms ) {
+				return array( bench_post_language( $post_id ) => (int) $post_id );
+			}
+			$tt = (int) $terms[0]->term_taxonomy_id;
+			if ( ! isset( $GLOBALS['bench_taxonomy_groups'][ $tt ] ) ) {
+				bench_taxonomy_prime( array( (int) $post_id ) );
+			}
+			$translations = array();
+			foreach ( $GLOBALS['bench_taxonomy_groups'][ $tt ] as $id ) {
+				$translations[ bench_post_language( $id ) ] = $id;
+			}
+			return $translations;
+
+		case 'table':
+			$translations = bench_table_rows( array( $post_id ) )[ $post_id ]['translations'];
+			_prime_post_caches( array_values( $translations ), false, false );
+			return $translations;
+	}
+	return array();
+}
+
+/**
+ * Translations of every post of a listing (language switcher, hreflang).
+ */
+function bench_listing_translations( array $posts ) {
+	$ids = wp_list_pluck( $posts, 'ID' );
+
+	if ( 'taxonomy' === getenv( 'BENCH_MODEL' ) ) {
+		bench_taxonomy_prime( $ids );
+	} elseif ( 'table' === getenv( 'BENCH_MODEL' ) ) {
+		$rows = bench_table_rows( $ids );
+		_prime_post_caches( array_merge( ...array_map( static fn( $r ) => array_values( $r['translations'] ), array_values( $rows ) ) ), false, false );
+	}
+	// The lang model primes the translations on `the_posts` already.
+
+	$all = array();
+	foreach ( $ids as $id ) {
+		$all[ $id ] = bench_translations( $id );
+	}
+	return $all;
+}
+
+/**
+ * Post counts per language and status (admin list views).
+ */
+function bench_counts() {
+	global $wpdb;
+
+	switch ( getenv( 'BENCH_MODEL' ) ) {
+		case 'lang':
+			return lang_count_posts( 'post' );
+		case 'mono':
+			return wp_count_posts( 'post' );
+	}
+
+	$key    = 'counts:' . wp_cache_get_last_changed( 'posts' ) . ':' . wp_cache_get_last_changed( 'terms' );
+	$counts = wp_cache_get( $key, 'bench_translations' );
+	if ( false === $counts ) {
+		$counts = 'taxonomy' === getenv( 'BENCH_MODEL' )
+			? $wpdb->get_results(
+				"SELECT tt.term_id, p.post_status, COUNT(*) n FROM {$wpdb->posts} p
+				JOIN {$wpdb->term_relationships} tr ON tr.object_id = p.ID
+				JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id AND tt.taxonomy = 'wp_language'
+				WHERE p.post_type = 'post' GROUP BY tt.term_id, p.post_status"
+			)
+			: $wpdb->get_results(
+				"SELECT t.locale, p.post_status, COUNT(*) n FROM {$wpdb->posts} p
+				JOIN {$wpdb->prefix}translations t ON t.element_id = p.ID AND t.element_type = 'post_post'
+				WHERE p.post_type = 'post' GROUP BY t.locale, p.post_status"
+			);
+		wp_cache_set( $key, $counts, 'bench_translations' );
+	}
+	return $counts;
+}
+
+/**
+ * Inserts a post with a language.
+ */
+function bench_insert( $locale ) {
+	global $wpdb;
+
+	$postarr = array(
+		'post_type'    => 'post',
+		'post_status'  => 'publish',
+		'post_title'   => 'Benchmark',
+		'post_content' => 'Benchmark content',
+	);
+
+	switch ( getenv( 'BENCH_MODEL' ) ) {
+		case 'lang':
+			// The editor and the REST API save the language as this meta key.
+			$postarr['meta_input'] = array( LANG_LANGUAGE_META_KEY => $locale );
+			return wp_insert_post( $postarr );
+		case 'taxonomy':
+			$id = wp_insert_post( $postarr );
+			wp_set_object_terms( $id, strtolower( $locale ), 'wp_language' );
+			return $id;
+		case 'table':
+			$id    = wp_insert_post( $postarr );
+			$group = 1 + (int) $wpdb->get_var( "SELECT MAX(group_id) FROM {$wpdb->prefix}translations" );
+			$wpdb->insert( "{$wpdb->prefix}translations", array( 'element_type' => 'post_post', 'element_id' => $id, 'group_id' => $group, 'locale' => $locale ) );
+			return $id;
+	}
+	return wp_insert_post( $postarr );
+}
+
+/**
+ * Copies a post as a draft translation and links it.
+ */
+function bench_create_translation( $source, $locale ) {
+	global $wpdb;
+
+	if ( 'lang' === getenv( 'BENCH_MODEL' ) ) {
+		return lang_create_translation( $source, $locale );
+	}
+
+	$translations = bench_translations( $source );
+	if ( isset( $translations[ $locale ] ) ) {
+		return new WP_Error( 'exists' );
+	}
+
+	$src = get_post( $source );
+	$id  = wp_insert_post(
+		array(
+			'post_type'    => $src->post_type,
+			'post_status'  => 'draft',
+			'post_title'   => $src->post_title,
+			'post_content' => $src->post_content,
+			'post_author'  => $src->post_author,
+		)
+	);
+
+	if ( 'taxonomy' === getenv( 'BENCH_MODEL' ) ) {
+		$terms = get_the_terms( $src, 'wp_translation_group' );
+		if ( $terms ) {
+			$group = (int) $terms[0]->term_id;
+		} else {
+			$name  = 'translation-' . wp_generate_uuid4();
+			$group = wp_insert_term( $name, 'wp_translation_group', array( 'slug' => $name ) )['term_id'];
+			wp_set_object_terms( $src->ID, array( $group ), 'wp_translation_group' );
+		}
+		wp_set_object_terms( $id, strtolower( $locale ), 'wp_language' );
+		wp_set_object_terms( $id, array( $group ), 'wp_translation_group' );
+		return $id;
+	}
+
+	$group = (int) $wpdb->get_var( $wpdb->prepare( "SELECT group_id FROM {$wpdb->prefix}translations WHERE element_type = %s AND element_id = %d", 'post_' . $src->post_type, $src->ID ) );
+	$wpdb->insert( "{$wpdb->prefix}translations", array( 'element_type' => 'post_' . $src->post_type, 'element_id' => $id, 'group_id' => $group, 'locale' => $locale ) );
+	wp_cache_set_posts_last_changed();
+	return $id;
+}
+
+// ---------------------------------------------------------------------------
+// Cases.
+// ---------------------------------------------------------------------------
+
+$listing = array(
+	'post_type'      => 'post',
+	'post_status'    => 'publish',
+	'posts_per_page' => 10,
+	'orderby'        => 'date',
+	'order'          => 'DESC',
+);
+
+$multilingual = 'mono' !== $model;
+
+// A post with at least 3 translations, in the middle of the table. The
+// content is the same in every model, so it is the same post.
+$group_post = 0;
+if ( $multilingual ) {
+	foreach ( $wpdb->get_col( $wpdb->prepare( "SELECT ID FROM {$wpdb->posts} WHERE post_type = 'post' AND ID >= %d ORDER BY ID LIMIT 50", $n_posts / 2 ) ) as $id ) {
+		if ( count( bench_translations( $id ) ) >= 3 ) {
+			$group_post = (int) $id;
+			break;
+		}
+	}
+}
+
+$reads = array(
+	'listing_all_languages'  => static fn() => new WP_Query( $listing ),
+	'listing'                => static fn() => new WP_Query( bench_lang_args( $listing, $locale ) ),
+	'listing_no_count'       => static fn() => new WP_Query( bench_lang_args( $listing + array( 'no_found_rows' => true ), $locale ) ),
+	'listing_default'        => static fn() => new WP_Query( bench_lang_args( $listing, $default ) ),
+	'listing_page_50'        => static fn() => new WP_Query( bench_lang_args( $listing + array( 'paged' => 50 ), $locale ) ),
+	'admin_list'             => static fn() => new WP_Query(
+		bench_lang_args(
+			array(
+				'post_type'      => 'post',
+				'post_status'    => array( 'publish', 'future', 'draft', 'pending', 'private' ),
+				'posts_per_page' => 20,
+				'orderby'        => 'date',
+				'order'          => 'DESC',
+			),
+			$locale
+		)
+	),
+	'category'               => static fn() => new WP_Query( bench_lang_args( $listing + array( 'cat' => 5 ), $locale ) ),
+	'category_meta'          => static fn() => new WP_Query(
+		bench_lang_args(
+			$listing + array(
+				'cat'        => 5,
+				'meta_query' => array(
+					array(
+						'key'   => 'featured',
+						'value' => '1',
+					),
+				),
+			),
+			$locale
+		)
+	),
+	'search'                 => static fn() => new WP_Query( bench_lang_args( $listing + array( 's' => 'magna veniam' ), $locale ) ),
+	'counts_by_language'     => static fn() => bench_counts(),
+);
+
+if ( $multilingual ) {
+	$reads['translations_of_post']  = static fn() => bench_translations( $group_post );
+	$reads['listing_with_switcher'] = static function () use ( $listing, $locale ) {
+		$q = new WP_Query( bench_lang_args( $listing, $locale ) );
+		return bench_listing_translations( $q->posts );
+	};
+}
+
+if ( getenv( 'BENCH_CASES' ) ) {
+	$reads = array_intersect_key( $reads, array_flip( explode( ',', getenv( 'BENCH_CASES' ) ) ) );
+}
+
+/**
+ * Summarizes the EXPLAIN of a query: table(access key, rows, extra) per row.
+ */
+function bench_explain( $sql ) {
+	global $wpdb;
+
+	if ( ! preg_match( '/^\s*SELECT/i', $sql ) ) {
+		return '';
+	}
+
+	$parts = array();
+	foreach ( (array) $wpdb->get_results( 'EXPLAIN ' . $sql, ARRAY_A ) as $row ) {
+		$extra = array();
+		foreach ( array( 'Using filesort', 'Using temporary', 'Using where', 'Using index' ) as $flag ) {
+			if ( false !== strpos( (string) $row['Extra'], $flag ) ) {
+				$extra[] = str_replace( 'Using ', '', $flag );
+			}
+		}
+		$parts[] = sprintf( '%s(%s %s, %s rows%s)', preg_replace( '/^wp_/', '', (string) $row['table'] ), $row['type'], $row['key'] ? $row['key'] : 'no key', $row['rows'], $extra ? ', ' . implode( '+', $extra ) : '' );
+	}
+
+	return implode( ' > ', $parts );
+}
+
+function bench_median( array $values ) {
+	sort( $values );
+	$n = count( $values );
+	return $n % 2 ? $values[ intdiv( $n, 2 ) ] : ( $values[ $n / 2 - 1 ] + $values[ $n / 2 ] ) / 2;
+}
+
+function bench_write( array $row ) {
+	file_put_contents( getenv( 'BENCH_OUT' ), wp_json_encode( $row ) . "\n", FILE_APPEND );
+	WP_CLI::log( $row['case'] . ': ' . $row['ms'] . ' ms, ' . $row['queries'] . ' queries' );
+}
+
+/**
+ * State every request has before the measured code runs.
+ */
+function bench_bootstrap() {
+	wp_load_alloptions();
+	if ( function_exists( 'lang_get_languages' ) ) {
+		lang_get_languages();
+	}
+	unset( $GLOBALS['bench_taxonomy_groups'] );
+}
+
+$base = array(
+	'db'    => DB_NAME,
+	'model' => $model,
+	'posts' => $n_posts,
+	'langs' => count( $languages ),
+	'cache' => $cache,
+);
+
+foreach ( $reads as $case => $fn ) {
+	// Warm InnoDB, and the object cache when there is a persistent one.
+	wp_cache_flush();
+	bench_bootstrap();
+	$fn();
+
+	$times      = array();
+	$sql_times  = array();
+	$queries    = array();
+	$main_times = array();
+	$main_sql   = '';
+
+	for ( $i = 0; $i < $runs; $i++ ) {
+		if ( 'redis' === $cache ) {
+			wp_cache_flush_runtime();
+		} else {
+			wp_cache_flush();
+		}
+		bench_bootstrap();
+		$wpdb->queries = array();
+
+		$t = hrtime( true );
+		$fn();
+		$times[] = ( hrtime( true ) - $t ) / 1e6;
+
+		$sql_time = 0;
+		$main     = null;
+		foreach ( $wpdb->queries as $q ) {
+			$sql_time += $q[1];
+			// The main query: WP_Query's ID query, or the GROUP BY of the counts.
+			if ( null === $main && preg_match( '/^\s*SELECT\s+(SQL_CALC_FOUND_ROWS\s+)?(DISTINCT\s+)?\S*posts\.ID\s+FROM|GROUP BY/i', $q[0] ) ) {
+				$main = $q;
+			}
+		}
+		if ( null !== $main ) {
+			$main_sql     = $main[0];
+			$main_times[] = $main[1] * 1000;
+		}
+		$sql_times[] = $sql_time * 1000;
+		$queries[]   = count( $wpdb->queries );
+	}
+
+	bench_write(
+		$base + array(
+			'case'    => $case,
+			'ms'      => round( bench_median( $times ), 2 ),
+			'sql_ms'  => round( bench_median( $sql_times ), 2 ),
+			'main_ms' => $main_times ? round( bench_median( $main_times ), 2 ) : null,
+			'queries' => bench_median( $queries ),
+			'explain' => 'none' === $cache ? bench_explain( $main_sql ) : '',
+			'sql'     => 'none' === $cache ? preg_replace( '/\s+/', ' ', $main_sql ) : '',
+		)
+	);
+}
+
+if ( getenv( 'BENCH_CASES' ) ) {
+	return;
+}
+
+// ---------------------------------------------------------------------------
+// Write cases. Every run is rolled back, so the data set does not change.
+// ---------------------------------------------------------------------------
+
+wp_set_current_user( 1 );
+
+// Sources: posts in the default language with no translation in $last.
+$sources = array();
+if ( $multilingual ) {
+	$candidates = $wpdb->get_col( $wpdb->prepare( "SELECT ID FROM {$wpdb->posts} WHERE post_type = 'post' AND post_status = 'publish' AND ID >= %d ORDER BY ID LIMIT %d", $n_posts / 2, $runs * 20 ) );
+	foreach ( $candidates as $id ) {
+		if ( bench_post_language( $id ) === $default && ! isset( bench_translations( $id )[ $last ] ) ) {
+			$sources[] = (int) $id;
+		}
+		if ( count( $sources ) >= $runs ) {
+			break;
+		}
+	}
+} else {
+	$sources = array_fill( 0, $runs, 0 );
+}
+
+$writes = array(
+	'insert_post' => static fn() => bench_insert( $locale ),
+);
+if ( $multilingual ) {
+	$writes['create_translation'] = static fn( $source ) => bench_create_translation( $source, $last );
+}
+
+foreach ( $writes as $case => $fn ) {
+	$times   = array();
+	$queries = array();
+
+	foreach ( $sources as $source ) {
+		wp_cache_flush();
+		if ( 'redis' === $cache && $source ) {
+			bench_translations( $source ); // A warm site.
+			wp_cache_flush_runtime();
+		}
+		bench_bootstrap();
+
+		$wpdb->query( 'START TRANSACTION' );
+		$wpdb->queries = array();
+
+		$t       = hrtime( true );
+		$result  = $fn( $source );
+		$times[] = ( hrtime( true ) - $t ) / 1e6;
+
+		$queries[] = count( $wpdb->queries );
+		$wpdb->query( 'ROLLBACK' );
+
+		if ( is_wp_error( $result ) || ! $result ) {
+			WP_CLI::warning( "$case failed: " . ( is_wp_error( $result ) ? $result->get_error_message() : 'empty' ) );
+		}
+	}
+
+	wp_cache_flush(); // Rolled back rows must not stay in the cache.
+
+	bench_write(
+		$base + array(
+			'case'    => $case,
+			'ms'      => round( bench_median( $times ), 2 ),
+			'sql_ms'  => null,
+			'main_ms' => null,
+			'queries' => bench_median( $queries ),
+			'explain' => '',
+			'sql'     => '',
+		)
+	);
+}
