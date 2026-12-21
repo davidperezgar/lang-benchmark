@@ -1,6 +1,6 @@
 # Lang benchmark
 
-Measures [Lang](https://github.com/davidperezgar/lang), a feature plugin for multilingual content in WordPress core, against a monolingual site and two other ways a plugin can store languages, on the same content. Results and conclusions: [docs/benchmark.md](https://github.com/davidperezgar/lang/blob/main/docs/benchmark.md) in the Lang repository, also copied in [RESULTS.md](RESULTS.md).
+Measures [Lang](https://github.com/davidperezgar/lang), a feature plugin for multilingual content in WordPress core, against a monolingual site and four other ways a plugin can store languages, on the same content. Results and conclusions: [docs/benchmark.md](https://github.com/davidperezgar/lang/blob/main/docs/benchmark.md) in the Lang repository, also copied in [RESULTS.md](RESULTS.md). The post meta and one-post models were added later: [RESULTS-2026-12-21.md](RESULTS-2026-12-21.md) compares all six.
 
 | Model | Language of a post | Translation group | Plugin |
 |---|---|---|---|
@@ -8,8 +8,10 @@ Measures [Lang](https://github.com/davidperezgar/lang), a feature plugin for mul
 | `lang` | `wp_posts.post_locale` column, index `(post_type, post_status, post_locale, post_date, ID)` | `wp_translation_group` term | Lang |
 | `taxonomy` | `wp_language` term on every post | `wp_translation_group` term | written in `run.php` |
 | `table` | row in a separate `wp_translations` table (`element_type`, `element_id`, `group_id`, `locale`) | `group_id` in that table | written in `run.php` |
+| `postmeta` | `_post_locale` meta row on every post | `wp_translation_group` term | written in `run.php` |
+| `onepost` | variants in a container block inside `post_content`; titles and slugs per language in post meta; `wp_language` terms for the set of languages available | none, there is one post | written in `run.php` |
 
-The taxonomy and custom-table models are written in `run.php` the way a careful plugin would: translations of a listing loaded with a fixed number of queries, and object cache where it is cheap to add.
+The models other than Lang are written in `run.php` the way a careful plugin would: translations of a listing loaded with a fixed number of queries, and object cache where it is cheap to add.
 
 ## Requirements
 
@@ -30,7 +32,7 @@ The taxonomy and custom-table models are written in `run.php` the way a careful 
 ```sh
 # 1. Generate the databases (copies the schema, options and users of `benchsrc`).
 for n in 100000 500000; do
-  for m in mono lang taxonomy table; do
+  for m in mono lang taxonomy table postmeta onepost; do
     php generate.php --source=benchsrc --db=bench_$((n/1000))k_$m --posts=$n --languages=5 --model=$m
   done
 done
@@ -42,13 +44,14 @@ done
 php report.php results.jsonl
 ```
 
-`generate.php` writes straight to MySQL: `wp_insert_post()` would take hours for 500,000 posts. Every model gets the same posts, IDs and dates (fixed seed). Every translation group has a post in the default language and each other language with a 50% chance; 85% posts and 15% pages; 90% published; 30 categories; three meta keys per post.
+`generate.php` writes straight to MySQL: `wp_insert_post()` would take hours for 500,000 posts. Every model gets the same posts, IDs and dates (fixed seed). Every translation group has a post in the default language and each other language with a 50% chance; 85% posts and 15% pages; 90% published; 30 categories; three meta keys per post. `--posts` counts language versions, so `onepost` has one row in `wp_posts` per translation group (156,322 linked groups and 166,776 posts for 500,000 versions).
 
 `run.php` reports the median of `BENCH_RUNS` runs (default 15) per case:
 
 - `ms`: wall time of the PHP call (`WP_Query` and everything it does).
 - `sql_ms`, `main_ms`: time of all queries, and of the main query (`SAVEQUERIES`).
 - `queries`: number of queries.
+- `found`: total posts found by listings, to check that every model returns the same content.
 - `explain`: `EXPLAIN` of the main query (runs without a persistent object cache only).
 
 With `BENCH_CACHE=none` the object cache is flushed before every run, as on a site without a persistent object cache. With `BENCH_CACHE=redis` the cache is primed once and every run starts with an empty runtime cache, so reads come from Redis. Write cases run in a transaction that is rolled back.
