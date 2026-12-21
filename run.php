@@ -6,7 +6,7 @@
  *   BENCH_DB=bench_100k_lang BENCH_MODEL=lang BENCH_CACHE=none BENCH_OUT=results.jsonl \
  *     wp eval-file run.php
  *
- * BENCH_MODEL: mono | lang | taxonomy | table (see generate.php). Lang must be
+ * BENCH_MODEL: mono | lang | taxonomy | table | postmeta | onepost (see generate.php). Lang must be
  *              active for `lang` only.
  * BENCH_CACHE: none  -> no persistent object cache; the object cache is
  *                       flushed before every run (a cold request).
@@ -38,15 +38,21 @@ $languages = array_merge( array( 'en_US' ), (array) get_option( 'lang_languages'
 $default   = $languages[0];
 $locale    = $languages[1]; // A non-default language.
 $last      = $languages[ count( $languages ) - 1 ];
-$n_posts   = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_type IN ('post','page')" );
+// Language versions, not rows: `onepost` has fewer rows in wp_posts.
+$n_posts   = (int) get_option( 'bench_posts' );
 
 // ---------------------------------------------------------------------------
 // Taxonomy and custom-table models. Each is written the way a careful plugin
 // would: batch loading in loops, object cache where it is cheap to add.
 // ---------------------------------------------------------------------------
 
-if ( 'taxonomy' === $model ) {
-	foreach ( array( 'wp_language', 'wp_translation_group' ) as $taxonomy ) {
+$model_taxonomies = array(
+	'taxonomy' => array( 'wp_language', 'wp_translation_group' ),
+	'postmeta' => array( 'wp_translation_group' ),
+	'onepost'  => array( 'wp_language' ),
+);
+if ( isset( $model_taxonomies[ $model ] ) ) {
+	foreach ( $model_taxonomies[ $model ] as $taxonomy ) {
 		register_taxonomy(
 			$taxonomy,
 			array( 'post', 'page' ),
@@ -59,6 +65,32 @@ if ( 'taxonomy' === $model ) {
 		);
 	}
 }
+
+if ( 'onepost' === $model ) {
+	// Renders the variant of the current language, or the source variant when
+	// there is no translation. The other variants are parsed, not rendered.
+	add_filter(
+		'pre_render_block',
+		static function ( $pre, $block ) {
+			if ( 'bench/variants' !== $block['blockName'] ) {
+				return $pre;
+			}
+			$source = null;
+			foreach ( $block['innerBlocks'] as $variant ) {
+				if ( $variant['attrs']['lang'] === $GLOBALS['bench_current_locale'] ) {
+					return render_block( $variant );
+				}
+				if ( $variant['attrs']['lang'] === $block['attrs']['source'] ) {
+					$source = $variant;
+				}
+			}
+			return $source ? render_block( $source ) : '';
+		},
+		10,
+		2
+	);
+}
+$GLOBALS['bench_current_locale'] = $locale;
 
 if ( 'table' === $model ) {
 	add_filter(
@@ -93,7 +125,15 @@ function bench_lang_args( array $args, $locale ) {
 		case 'lang':
 			$args['lang'] = $locale;
 			break;
+		case 'postmeta':
+			$args['meta_query']   = $args['meta_query'] ?? array();
+			$args['meta_query'][] = array(
+				'key'   => '_post_locale',
+				'value' => $locale,
+			);
+			break;
 		case 'taxonomy':
+		case 'onepost':
 			$args['tax_query']   = $args['tax_query'] ?? array();
 			$args['tax_query'][] = array(
 				'taxonomy' => 'wp_language',
@@ -118,6 +158,10 @@ function bench_post_language( $post_id ) {
 		case 'taxonomy':
 			$terms = get_the_terms( $post_id, 'wp_language' );
 			return $terms ? $terms[0]->name : '';
+		case 'postmeta':
+			return get_post_meta( $post_id, '_post_locale', true );
+		case 'onepost':
+			return 'en_US'; // The source language of every post in the data set.
 		case 'table':
 			return bench_table_rows( array( $post_id ) )[ $post_id ]['locale'] ?? '';
 	}
@@ -166,7 +210,7 @@ function bench_table_rows( array $ids ) {
 }
 
 /**
- * Taxonomy model: loads the translations of many posts with a fixed number of
+ * Taxonomy and post meta models: loads the translations of many posts with a fixed number of
  * queries (group members, then their posts and terms).
  */
 function bench_taxonomy_prime( array $ids ) {
@@ -198,7 +242,7 @@ function bench_taxonomy_prime( array $ids ) {
 	}
 	$GLOBALS['bench_taxonomy_groups'] = $by_group + ( $GLOBALS['bench_taxonomy_groups'] ?? array() );
 
-	_prime_post_caches( array_merge( ...array_values( $by_group ) ), true, false );
+	_prime_post_caches( array_merge( ...array_values( $by_group ) ), true, 'postmeta' === getenv( 'BENCH_MODEL' ) );
 }
 
 /**
@@ -209,7 +253,17 @@ function bench_translations( $post_id ) {
 		case 'lang':
 			return lang_get_post_translations( $post_id );
 
+		case 'onepost':
+			$translations = array();
+			foreach ( (array) get_the_terms( $post_id, 'wp_language' ) as $term ) {
+				// What a language switcher needs: the slug in each language.
+				get_post_meta( $post_id, "_slug_{$term->name}", true );
+				$translations[ $term->name ] = (int) $post_id;
+			}
+			return $translations;
+
 		case 'taxonomy':
+		case 'postmeta':
 			$terms = get_the_terms( $post_id, 'wp_translation_group' );
 			if ( ! $terms ) {
 				return array( bench_post_language( $post_id ) => (int) $post_id );
@@ -238,13 +292,14 @@ function bench_translations( $post_id ) {
 function bench_listing_translations( array $posts ) {
 	$ids = wp_list_pluck( $posts, 'ID' );
 
-	if ( 'taxonomy' === getenv( 'BENCH_MODEL' ) ) {
+	if ( in_array( getenv( 'BENCH_MODEL' ), array( 'taxonomy', 'postmeta' ), true ) ) {
 		bench_taxonomy_prime( $ids );
 	} elseif ( 'table' === getenv( 'BENCH_MODEL' ) ) {
 		$rows = bench_table_rows( $ids );
 		_prime_post_caches( array_merge( ...array_map( static fn( $r ) => array_values( $r['translations'] ), array_values( $rows ) ) ), false, false );
 	}
-	// The lang model primes the translations on `the_posts` already.
+	// The lang model primes the translations on `the_posts` already, and in
+	// `onepost` they are the terms and meta that WP_Query loads.
 
 	$all = array();
 	foreach ( $ids as $id ) {
@@ -269,21 +324,81 @@ function bench_counts() {
 	$key    = 'counts:' . wp_cache_get_last_changed( 'posts' ) . ':' . wp_cache_get_last_changed( 'terms' );
 	$counts = wp_cache_get( $key, 'bench_translations' );
 	if ( false === $counts ) {
-		$counts = 'taxonomy' === getenv( 'BENCH_MODEL' )
-			? $wpdb->get_results(
-				"SELECT tt.term_id, p.post_status, COUNT(*) n FROM {$wpdb->posts} p
-				JOIN {$wpdb->term_relationships} tr ON tr.object_id = p.ID
-				JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id AND tt.taxonomy = 'wp_language'
-				WHERE p.post_type = 'post' GROUP BY tt.term_id, p.post_status"
-			)
-			: $wpdb->get_results(
-				"SELECT t.locale, p.post_status, COUNT(*) n FROM {$wpdb->posts} p
+		$from_terms = "SELECT tt.term_id, p.post_status, COUNT(*) n FROM {$wpdb->posts} p
+			JOIN {$wpdb->term_relationships} tr ON tr.object_id = p.ID
+			JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id AND tt.taxonomy = 'wp_language'
+			WHERE p.post_type = 'post' GROUP BY tt.term_id, p.post_status";
+		$sql        = array(
+			'taxonomy' => $from_terms,
+			'onepost'  => $from_terms,
+			'postmeta' => "SELECT pm.meta_value, p.post_status, COUNT(*) n FROM {$wpdb->posts} p
+				JOIN {$wpdb->postmeta} pm ON pm.post_id = p.ID AND pm.meta_key = '_post_locale'
+				WHERE p.post_type = 'post' GROUP BY pm.meta_value, p.post_status",
+			'table'    => "SELECT t.locale, p.post_status, COUNT(*) n FROM {$wpdb->posts} p
 				JOIN {$wpdb->prefix}translations t ON t.element_id = p.ID AND t.element_type = 'post_post'
-				WHERE p.post_type = 'post' GROUP BY t.locale, p.post_status"
-			);
+				WHERE p.post_type = 'post' GROUP BY t.locale, p.post_status",
+		);
+		$counts     = $wpdb->get_results( $sql[ getenv( 'BENCH_MODEL' ) ] );
 		wp_cache_set( $key, $counts, 'bench_translations' );
 	}
 	return $counts;
+}
+
+/**
+ * One-post model: stores the set of languages found in the content.
+ */
+function bench_onepost_index( $post_id, array $blocks ) {
+	$locales = array();
+	foreach ( $blocks as $block ) {
+		if ( 'bench/variants' === $block['blockName'] ) {
+			foreach ( $block['innerBlocks'] as $variant ) {
+				$locales[ $variant['attrs']['lang'] ] = strtolower( $variant['attrs']['lang'] );
+			}
+		}
+	}
+	wp_set_object_terms( $post_id, array_values( $locales ), 'wp_language' );
+}
+
+/**
+ * Adds an image to a post in every language, as when a shared image changes.
+ */
+function bench_update_shared( $source ) {
+	$image = '<!-- wp:image --><figure class="wp-block-image"><img src="http://localhost/new.jpg" alt=""/></figure><!-- /wp:image -->';
+	$ids   = array_unique( array_values( bench_translations( $source ) ) );
+	foreach ( $ids as $id ) {
+		$content = get_post( $id )->post_content . $image;
+		$result  = wp_update_post( wp_slash( array( 'ID' => $id, 'post_content' => $content ) ), true );
+		if ( is_wp_error( $result ) ) {
+			return $result;
+		}
+		if ( 'onepost' === getenv( 'BENCH_MODEL' ) ) {
+			bench_onepost_index( $id, parse_blocks( $content ) );
+		}
+	}
+	return $ids[0];
+}
+
+/**
+ * Markup of a page with 40 blocks, 10 of them images. $translated blocks have
+ * text in every language; in `onepost` those are containers with variants.
+ */
+function bench_page_markup( $translated, array $locales ) {
+	$text = str_repeat( 'Lorem ipsum dolor sit amet consectetur adipiscing elit. ', 5 );
+	$out  = '';
+	for ( $i = 0; $i < 40; $i++ ) {
+		if ( $i % 4 === 3 ) {
+			$out .= '<!-- wp:image --><figure class="wp-block-image"><img src="http://localhost/' . $i . '.jpg" alt=""/></figure><!-- /wp:image -->';
+		} elseif ( 'onepost' === getenv( 'BENCH_MODEL' ) && $translated-- > 0 ) {
+			$out .= '<!-- wp:bench/variants {"source":"en_US"} -->';
+			foreach ( $locales as $l ) {
+				$out .= '<!-- wp:paragraph {"lang":"' . $l . '"} --><p lang="' . $l . '">' . $text . '</p><!-- /wp:paragraph -->';
+			}
+			$out .= '<!-- /wp:bench/variants -->';
+		} else {
+			$out .= '<!-- wp:paragraph --><p>' . $text . '</p><!-- /wp:paragraph -->';
+		}
+	}
+	return $out;
 }
 
 /**
@@ -304,6 +419,14 @@ function bench_insert( $locale ) {
 			// The editor and the REST API save the language as this meta key.
 			$postarr['meta_input'] = array( LANG_LANGUAGE_META_KEY => $locale );
 			return wp_insert_post( $postarr );
+		case 'postmeta':
+			$postarr['meta_input'] = array( '_post_locale' => $locale );
+			return wp_insert_post( $postarr );
+		case 'onepost':
+			$postarr['post_content'] = '<!-- wp:bench/variants {"source":"' . $locale . '"} --><!-- wp:paragraph {"lang":"' . $locale . '"} --><p lang="' . $locale . '">Benchmark content</p><!-- /wp:paragraph --><!-- /wp:bench/variants -->';
+			$id                      = wp_insert_post( $postarr );
+			bench_onepost_index( $id, parse_blocks( $postarr['post_content'] ) );
+			return $id;
 		case 'taxonomy':
 			$id = wp_insert_post( $postarr );
 			wp_set_object_terms( $id, strtolower( $locale ), 'wp_language' );
@@ -333,6 +456,32 @@ function bench_create_translation( $source, $locale ) {
 	}
 
 	$src = get_post( $source );
+
+	if ( 'onepost' === getenv( 'BENCH_MODEL' ) ) {
+		// Every container gets a copy of its source variant, in the new language.
+		$blocks = parse_blocks( $src->post_content );
+		foreach ( $blocks as &$block ) {
+			if ( 'bench/variants' === $block['blockName'] ) {
+				$from                    = $block['attrs']['source'];
+				$variant                 = $block['innerBlocks'][0];
+				$variant['attrs']['lang'] = $locale;
+				$variant['innerHTML']    = str_replace( "lang=\"$from\"", "lang=\"$locale\"", $variant['innerHTML'] );
+				$variant['innerContent'] = array( $variant['innerHTML'] );
+				$block['innerBlocks'][]  = $variant;
+				$block['innerContent'][] = null;
+			}
+		}
+		unset( $block );
+		$id = wp_update_post( wp_slash( array( 'ID' => $src->ID, 'post_content' => serialize_blocks( $blocks ) ) ), true );
+		if ( is_wp_error( $id ) ) {
+			return $id;
+		}
+		update_post_meta( $id, "_title_$locale", wp_slash( $src->post_title ) );
+		update_post_meta( $id, "_slug_$locale", $src->post_name . '-' . strtolower( $locale ) );
+		bench_onepost_index( $id, $blocks );
+		return $id;
+	}
+
 	$id  = wp_insert_post(
 		array(
 			'post_type'    => $src->post_type,
@@ -343,7 +492,7 @@ function bench_create_translation( $source, $locale ) {
 		)
 	);
 
-	if ( 'taxonomy' === getenv( 'BENCH_MODEL' ) ) {
+	if ( in_array( getenv( 'BENCH_MODEL' ), array( 'taxonomy', 'postmeta' ), true ) ) {
 		$terms = get_the_terms( $src, 'wp_translation_group' );
 		if ( $terms ) {
 			$group = (int) $terms[0]->term_id;
@@ -352,7 +501,11 @@ function bench_create_translation( $source, $locale ) {
 			$group = wp_insert_term( $name, 'wp_translation_group', array( 'slug' => $name ) )['term_id'];
 			wp_set_object_terms( $src->ID, array( $group ), 'wp_translation_group' );
 		}
-		wp_set_object_terms( $id, strtolower( $locale ), 'wp_language' );
+		if ( 'postmeta' === getenv( 'BENCH_MODEL' ) ) {
+			update_post_meta( $id, '_post_locale', $locale );
+		} else {
+			wp_set_object_terms( $id, strtolower( $locale ), 'wp_language' );
+		}
 		wp_set_object_terms( $id, array( $group ), 'wp_translation_group' );
 		return $id;
 	}
@@ -426,6 +579,13 @@ $reads = array(
 	'counts_by_language'     => static fn() => bench_counts(),
 );
 
+// Rendering a page does not depend on the size of the database. The content is
+// built once, outside of the measured code.
+foreach ( array( 'render_page_full' => 30, 'render_page_partial' => 6 ) as $case => $translated ) {
+	$markup         = bench_page_markup( $translated, $languages );
+	$reads[ $case ] = static fn() => do_blocks( $markup );
+}
+
 if ( $multilingual ) {
 	$reads['translations_of_post']  = static fn() => bench_translations( $group_post );
 	$reads['listing_with_switcher'] = static function () use ( $listing, $locale ) {
@@ -496,7 +656,8 @@ foreach ( $reads as $case => $fn ) {
 	// Warm InnoDB, and the object cache when there is a persistent one.
 	wp_cache_flush();
 	bench_bootstrap();
-	$fn();
+	$result = $fn();
+	$found  = $result instanceof WP_Query ? $result->found_posts : null;
 
 	$times      = array();
 	$sql_times  = array();
@@ -541,6 +702,7 @@ foreach ( $reads as $case => $fn ) {
 			'sql_ms'  => round( bench_median( $sql_times ), 2 ),
 			'main_ms' => $main_times ? round( bench_median( $main_times ), 2 ) : null,
 			'queries' => bench_median( $queries ),
+			'found'   => $found,
 			'explain' => 'none' === $cache ? bench_explain( $main_sql ) : '',
 			'sql'     => 'none' === $cache ? preg_replace( '/\s+/', ' ', $main_sql ) : '',
 		)
@@ -557,8 +719,10 @@ if ( getenv( 'BENCH_CASES' ) ) {
 
 wp_set_current_user( 1 );
 
-// Sources: posts in the default language with no translation in $last.
+// Sources: posts in the default language with no translation in $last, and
+// posts with exactly 3 languages for the shared update.
 $sources = array();
+$shared  = array();
 if ( $multilingual ) {
 	$candidates = $wpdb->get_col( $wpdb->prepare( "SELECT ID FROM {$wpdb->posts} WHERE post_type = 'post' AND post_status = 'publish' AND ID >= %d ORDER BY ID LIMIT %d", $n_posts / 2, $runs * 20 ) );
 	foreach ( $candidates as $id ) {
@@ -567,6 +731,11 @@ if ( $multilingual ) {
 		}
 		if ( count( $sources ) >= $runs ) {
 			break;
+		}
+	}
+	foreach ( $candidates as $id ) {
+		if ( count( $shared ) < $runs && bench_post_language( $id ) === $default && 3 === count( bench_translations( $id ) ) ) {
+			$shared[] = (int) $id;
 		}
 	}
 } else {
@@ -578,13 +747,14 @@ $writes = array(
 );
 if ( $multilingual ) {
 	$writes['create_translation'] = static fn( $source ) => bench_create_translation( $source, $last );
+	$writes['update_shared']      = static fn( $source ) => bench_update_shared( $source );
 }
 
 foreach ( $writes as $case => $fn ) {
 	$times   = array();
 	$queries = array();
 
-	foreach ( $sources as $source ) {
+	foreach ( 'update_shared' === $case ? $shared : $sources as $source ) {
 		wp_cache_flush();
 		if ( 'redis' === $cache && $source ) {
 			bench_translations( $source ); // A warm site.

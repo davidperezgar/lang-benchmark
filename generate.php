@@ -13,6 +13,14 @@
  *             `wp_translation_group` terms.
  *   table     Custom-table model: one row per post in a separate table with
  *             the locale and a translation group ID.
+ *   postmeta  Post meta model: a `_post_locale` meta row on every post, groups
+ *             as `wp_translation_group` terms.
+ *   onepost   One-post model: one post per translation group. The languages
+ *             are variants inside the content, in a container block; titles
+ *             and slugs per language are post meta, and `wp_language` terms
+ *             hold the set of languages the post is available in.
+ *
+ * --posts counts language versions, so `onepost` has fewer rows in wp_posts.
  *
  * The content is the same in every model with the same --posts and
  * --languages (fixed random seed), so post IDs and results can be compared.
@@ -39,8 +47,8 @@ $num_langs = (int) ( $opts['languages'] ?? 0 );
 $model     = $opts['model'] ?? '';
 $p         = $opts['prefix'] ?? 'wp_';
 
-if ( ! $db || ! in_array( $model, array( 'mono', 'lang', 'taxonomy', 'table' ), true ) || $total < 1 || $num_langs < 2 ) {
-	fwrite( STDERR, "Usage: php generate.php --db=NAME --posts=N --languages=N --model=mono|lang|taxonomy|table\n" );
+if ( ! $db || ! in_array( $model, array( 'mono', 'lang', 'taxonomy', 'table', 'postmeta', 'onepost' ), true ) || $total < 1 || $num_langs < 2 ) {
+	fwrite( STDERR, "Usage: php generate.php --db=NAME --posts=N --languages=N --model=mono|lang|taxonomy|table|postmeta|onepost\n" );
 	exit( 1 );
 }
 
@@ -115,6 +123,9 @@ q( "INSERT INTO {$p}options (option_name, option_value, autoload) VALUES ('WPLAN
 q( "INSERT INTO {$p}options (option_name, option_value, autoload) VALUES ('lang_languages', " . esc( serialize( array_slice( $locales, 1 ) ) ) . ", 'on')" );
 q( "INSERT INTO {$p}options (option_name, option_value, autoload) VALUES ('active_plugins', " . esc( serialize( 'lang' === $model ? array( 'lang/lang.php' ) : array() ) ) . ", 'on')" );
 
+// Language versions generated, which is not the number of rows in `onepost`.
+q( "INSERT INTO {$p}options (option_name, option_value, autoload) VALUES ('bench_posts', '$total', 'off')" );
+
 if ( 'lang' === $model ) {
 	// The same column and index as lang_install().
 	q(
@@ -167,7 +178,7 @@ for ( $i = 1; $i <= 30; $i++ ) {
 }
 
 $lang_terms = array();
-if ( 'taxonomy' === $model ) {
+if ( in_array( $model, array( 'taxonomy', 'onepost' ), true ) ) {
 	foreach ( $locales as $locale ) {
 		++$term_id;
 		$lang_terms[ $locale ] = $term_id;
@@ -220,7 +231,7 @@ while ( $id < $total ) {
 		++$groups;
 		// Drawn in every model, so all models consume the same random numbers.
 		$uuid = sprintf( 'translation-%08x-%04x-4%03x-%04x-%012x', $group, mt_rand( 0, 0xffff ), mt_rand( 0, 0xfff ), mt_rand( 0x8000, 0xbfff ), mt_rand() );
-		if ( in_array( $model, array( 'lang', 'taxonomy' ), true ) ) {
+		if ( in_array( $model, array( 'lang', 'taxonomy', 'postmeta' ), true ) ) {
 			++$term_id;
 			$group_tt = $term_id;
 			$terms->add( array( $term_id, $uuid, $uuid, 0 ) );
@@ -229,6 +240,8 @@ while ( $id < $total ) {
 		}
 	}
 
+	$variants = array();
+
 	foreach ( $members as $k => $locale ) {
 		++$id;
 		$roll   = mt_rand( 1, 100 );
@@ -236,6 +249,14 @@ while ( $id < $total ) {
 		$date   = gmdate( 'Y-m-d H:i:s', $ts + $k * 3600 );
 		$title  = ucfirst( implode( ' ', array_map( fn() => $words[ mt_rand( 0, count( $words ) - 1 ) ], range( 1, 6 ) ) ) ) . " $id";
 		$body   = '<!-- wp:paragraph --><p>' . implode( ' ', array_map( fn() => $words[ mt_rand( 0, count( $words ) - 1 ) ], range( 1, 80 ) ) ) . '</p><!-- /wp:paragraph -->';
+		$views  = mt_rand( 0, 100000 );
+
+		if ( 'onepost' === $model ) {
+			// Written below, once every language of the group is known.
+			$variants[ $locale ] = compact( 'id', 'status', 'date', 'title', 'body', 'views' );
+			continue;
+		}
+
 		$row    = array( $id, 1, $date, $date, $body, $title, '', $status, "post-$id", '', '', $date, $date, '', "http://localhost/?p=$id", $post_type );
 		if ( 'lang' === $model ) {
 			$row[] = $locale;
@@ -243,8 +264,12 @@ while ( $id < $total ) {
 		$posts->add( $row );
 
 		$meta->add( array( $id, 'featured', $featured ) );
-		$meta->add( array( $id, 'views', mt_rand( 0, 100000 ) ) );
+		$meta->add( array( $id, 'views', $views ) );
 		$meta->add( array( $id, '_edit_last', '1' ) );
+
+		if ( 'postmeta' === $model ) {
+			$meta->add( array( $id, '_post_locale', $locale ) );
+		}
 
 		if ( 'post' === $post_type ) {
 			foreach ( $cats as $cat ) {
@@ -262,6 +287,34 @@ while ( $id < $total ) {
 		}
 		if ( $trans ) {
 			$trans->add( array( 'post_' . $post_type, $id, $group, $locale ) );
+		}
+	}
+
+	if ( $variants ) {
+		// The post keeps the ID, title, status and date of the default language.
+		$source  = $variants[ $default ];
+		$sid     = $source['id'];
+		$content = '<!-- wp:bench/variants {"source":"' . $default . '"} -->';
+		foreach ( $variants as $locale => $v ) {
+			$content .= str_replace( array( '<!-- wp:paragraph -->', '<p>' ), array( '<!-- wp:paragraph {"lang":"' . $locale . '"} -->', '<p lang="' . $locale . '">' ), $v['body'] );
+			$tr->add( array( $sid, $lang_terms[ $locale ], 0 ) );
+			++$counts[ $lang_terms[ $locale ] ];
+			if ( $locale !== $default ) {
+				$meta->add( array( $sid, "_title_$locale", $v['title'] ) );
+				$meta->add( array( $sid, "_slug_$locale", "post-{$v['id']}" ) );
+			}
+		}
+		$content .= '<!-- /wp:bench/variants -->';
+
+		$posts->add( array( $sid, 1, $source['date'], $source['date'], $content, $source['title'], '', $source['status'], "post-$sid", '', '', $source['date'], $source['date'], '', "http://localhost/?p=$sid", $post_type ) );
+		$meta->add( array( $sid, 'featured', $featured ) );
+		$meta->add( array( $sid, 'views', $source['views'] ) );
+		$meta->add( array( $sid, '_edit_last', '1' ) );
+		if ( 'post' === $post_type ) {
+			foreach ( $cats as $cat ) {
+				$tr->add( array( $sid, $cat, 0 ) );
+				++$counts[ $cat ];
+			}
 		}
 	}
 }
