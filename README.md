@@ -1,6 +1,6 @@
 # Lang benchmark
 
-Measures [Lang](https://github.com/davidperezgar/lang), a feature plugin for multilingual content in WordPress core, against a monolingual site and four other ways a plugin can store languages, on the same content. Results and conclusions: [docs/benchmark.md](https://github.com/davidperezgar/lang/blob/main/docs/benchmark.md) in the Lang repository, also copied in [RESULTS.md](RESULTS.md). The post meta and one-post models were added later: [RESULTS-2026-12-21.md](RESULTS-2026-12-21.md) compares all six.
+Measures multilingual content models in WordPress, against a monolingual site and four other ways a plugin can store languages, on the same content. Results and conclusions: [docs/benchmark.md](https://github.com/davidperezgar/lang/blob/main/docs/benchmark.md) in the Lang repository, also copied in [RESULTS.md](RESULTS.md). The post meta and one-post models were added later: [RESULTS-2026-12-21.md](RESULTS-2026-12-21.md) compares all six.
 
 | Model | Language of a post | Translation group | Plugin |
 |---|---|---|---|
