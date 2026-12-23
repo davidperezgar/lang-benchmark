@@ -18,9 +18,10 @@ DBS=$(mysql -h127.0.0.1 -uroot -proot -N -e "SHOW DATABASES" | grep "^${PREFIX}"
 for db in $DBS; do
 	model=${db##*_}
 	case $model in
-		lang) skip=--skip-plugins=qtrad ;;
-		qtrad) skip=--skip-plugins=lang ;;
-		*) skip=--skip-plugins=lang,qtrad ;;
+		lang) skip=--skip-plugins=qtrad,wpglobus ;;
+		qtrad) skip=--skip-plugins=lang,wpglobus ;;
+		wpglobus) skip=--skip-plugins=lang,qtrad ;;
+		*) skip=--skip-plugins=lang,qtrad,wpglobus ;;
 	esac
 	for cache in none redis; do
 		if [ "$cache" = redis ]; then

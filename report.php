@@ -16,13 +16,20 @@ foreach ( file( $argv[1], FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES ) as $li
 }
 
 $titles = array(
-	'mono'     => 'Monolingual',
-	'lang'     => 'Lang (column)',
-	'taxonomy' => 'Taxonomy model',
-	'table'    => 'Custom-table model',
-	'postmeta' => 'Post meta model',
-	'onepost'  => 'One-post model',
-	'qtrad'    => 'qTrad (one post)',
+	'mono'        => 'Monolingual',
+	'lang'        => 'Lang (column)',
+	'taxonomy'    => 'Taxonomy',
+	'table'       => 'Custom table',
+	'postmeta'    => 'Post meta',
+	'onepost'     => 'One post: blocks',
+	'inline'      => 'One post: inline',
+	'langmeta'    => 'One post: meta',
+	'json'        => 'One post: JSON',
+	'jsonindex'   => 'One post: JSON + index',
+	'hybrid'      => 'One post: meta + blocks',
+	'hybridindex' => 'One post: meta + blocks + index',
+	'qtrad'       => 'qTrad (one post)',
+	'wpglobus'    => 'WPGlobus (one post)',
 );
 // Only the models in the results.
 $run = array();
@@ -34,7 +41,7 @@ foreach ( $rows as $by_cache ) {
 	}
 }
 $models = array_keys( array_intersect_key( $titles, $run ) );
-$order  = array( 'listing_all_languages', 'listing', 'listing_no_count', 'listing_default', 'listing_page_50', 'admin_list', 'category', 'category_meta', 'search', 'counts_by_language', 'translations_of_post', 'listing_with_switcher', 'render_page_full', 'render_page_partial', 'insert_post', 'create_translation', 'update_shared' );
+$order  = array( 'listing_all_languages', 'listing', 'listing_no_count', 'listing_default', 'listing_page_50', 'admin_list', 'category', 'category_meta', 'search', 'counts_by_language', 'translations_of_post', 'single_by_slug', 'load_long_posts', 'listing_with_switcher', 'render_page_full', 'render_page_partial', 'insert_post', 'create_translation', 'update_shared' );
 
 function by_order( array $cases ) {
 	global $order;
