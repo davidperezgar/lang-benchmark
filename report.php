@@ -29,6 +29,7 @@ $titles = array(
 	'hybrid'      => 'One post: meta + blocks',
 	'hybridindex' => 'One post: meta + blocks + index',
 	'qtrad'       => 'qTrad (one post)',
+	'wpglobus'    => 'WPGlobus (one post)',
 );
 // Only the models in the results.
 $run = array();

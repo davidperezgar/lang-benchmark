@@ -1,6 +1,6 @@
 # Lang benchmark
 
-Measures multilingual content models in WordPress, against a monolingual site and eleven other ways a plugin can store languages, on the same content. Results and conclusions: [docs/benchmark.md](https://github.com/davidperezgar/lang/blob/main/docs/benchmark.md) in the Lang repository, also copied in [RESULTS.md](RESULTS.md). The post meta and one-post models were added later: [RESULTS-2026-12-21.md](RESULTS-2026-12-21.md) compares those six. Six more one-post models (inline markers, post meta, JSON columns, and post meta with block variants, the last two also with an index table) are in [RESULTS-2026-12-23.md](RESULTS-2026-12-23.md). The qTrad plugin was added after that: [RESULTS-2026-12-23-qtrad.md](RESULTS-2026-12-23-qtrad.md).
+Measures multilingual content models in WordPress, against a monolingual site and twelve other ways a plugin can store languages, on the same content. Results and conclusions: [docs/benchmark.md](https://github.com/davidperezgar/lang/blob/main/docs/benchmark.md) in the Lang repository, also copied in [RESULTS.md](RESULTS.md). The post meta and one-post models were added later: [RESULTS-2026-12-21.md](RESULTS-2026-12-21.md) compares those six. Six more one-post models (inline markers, post meta, JSON columns, and post meta with block variants, the last two also with an index table) are in [RESULTS-2026-12-23.md](RESULTS-2026-12-23.md). The qTrad plugin was added after that: [RESULTS-2026-12-23-qtrad.md](RESULTS-2026-12-23-qtrad.md). WPGlobus too, on another machine (MySQL): [RESULTS-2026-12-23-wpglobus.md](RESULTS-2026-12-23-wpglobus.md).
 
 | Model | Language of a post | Translation group | Plugin |
 |---|---|---|---|
@@ -17,13 +17,14 @@ Measures multilingual content models in WordPress, against a monolingual site an
 | `hybrid` | titles and slugs as in `langmeta`, content as in `onepost`; the title meta tells the languages available | none, there is one post | written in `run.php` |
 | `hybridindex` | `hybrid`, plus the `wp_post_locales` table | none, there is one post | written in `run.php` |
 | `qtrad` | every language inside `post_title` and `post_content`, between language markers; slugs per language in post meta; one `_qtrad_available_languages` meta row lists the languages available, and a `wp_qtrad_missing_translations` table (`language`, `post_id`) the missing ones | none, there is one post | [qTrad](https://wordpress.org/plugins/qtrad/) |
+| `wpglobus` | every language inside `post_title` and `post_content`, between markers, `{:en}Hello{:}{:es}Hola{:}`; no translated slugs (the language is a URL prefix, the slug is the core `post_name`); listings are not filtered by language, a post without a translation shows in the default language | none, there is one post | [WPGlobus](https://wordpress.org/plugins/wpglobus/) |
 
-The models other than Lang and qTrad are written in `run.php` the way a careful plugin would: translations of a listing loaded with a fixed number of queries, and object cache where it is cheap to add.
+The models other than Lang, qTrad and WPGlobus are written in `run.php` the way a careful plugin would: translations of a listing loaded with a fixed number of queries, and object cache where it is cheap to add.
 
 ## Requirements
 
 - MySQL 8 or MariaDB 10.6+, PHP 8.1+ with mysqli, WP-CLI.
-- A fresh WordPress install whose `wp-config.php` reads the database name from the environment, so one install runs against every generated database. Lang must be in `wp-content/plugins/lang` and qTrad in `wp-content/plugins/qtrad`, but not active in the source database:
+- A fresh WordPress install whose `wp-config.php` reads the database name from the environment, so one install runs against every generated database. Lang must be in `wp-content/plugins/lang`, qTrad in `wp-content/plugins/qtrad` and WPGlobus in `wp-content/plugins/wpglobus`, but not active in the source database:
 
   ```php
   define( 'DB_NAME', getenv( 'BENCH_DB' ) ?: 'benchsrc' );

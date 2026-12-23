@@ -40,6 +40,11 @@
  *             language between language markers, slugs per language are post
  *             meta, and one meta row lists the languages the post has text in.
  *             The plugin is active.
+ *   wpglobus  One-post model of the WPGlobus plugin (free, wordpress.org): title
+ *             and content hold every language between markers,
+ *             `{:en}Hello{:}{:es}Hola{:}`. No translated slugs: every language
+ *             uses the core post_name, with the language as a URL prefix. The
+ *             plugin is active.
  *
  * --posts counts language versions, so the one-post models (`onepost` and the
  * ones after it) have fewer rows in wp_posts.
@@ -49,7 +54,7 @@
  *
  * Writes to MySQL directly (mysqli): inserting 100,000 posts through
  * wp_insert_post() takes hours. The source database must be a fresh
- * WordPress install without Lang or qTrad active; its tables, options and users are
+ * WordPress install without Lang, qTrad or WPGlobus active; its tables, options and users are
  * copied.
  *
  * @package Lang
@@ -69,12 +74,12 @@ $num_langs = (int) ( $opts['languages'] ?? 0 );
 $model     = $opts['model'] ?? '';
 $p         = $opts['prefix'] ?? 'wp_';
 
-if ( ! $db || ! in_array( $model, array( 'mono', 'lang', 'taxonomy', 'table', 'postmeta', 'onepost', 'inline', 'langmeta', 'json', 'jsonindex', 'hybrid', 'hybridindex', 'qtrad' ), true ) || $total < 1 || $num_langs < 2 ) {
-	fwrite( STDERR, "Usage: php generate.php --db=NAME --posts=N --languages=N --model=mono|lang|taxonomy|table|postmeta|onepost|inline|langmeta|json|jsonindex|hybrid|hybridindex|qtrad\n" );
+if ( ! $db || ! in_array( $model, array( 'mono', 'lang', 'taxonomy', 'table', 'postmeta', 'onepost', 'inline', 'langmeta', 'json', 'jsonindex', 'hybrid', 'hybridindex', 'qtrad', 'wpglobus' ), true ) || $total < 1 || $num_langs < 2 ) {
+	fwrite( STDERR, "Usage: php generate.php --db=NAME --posts=N --languages=N --model=mono|lang|taxonomy|table|postmeta|onepost|inline|langmeta|json|jsonindex|hybrid|hybridindex|qtrad|wpglobus\n" );
 	exit( 1 );
 }
 
-$single_post = in_array( $model, array( 'onepost', 'inline', 'langmeta', 'json', 'jsonindex', 'hybrid', 'hybridindex', 'qtrad' ), true );
+$single_post = in_array( $model, array( 'onepost', 'inline', 'langmeta', 'json', 'jsonindex', 'hybrid', 'hybridindex', 'qtrad', 'wpglobus' ), true );
 $has_index   = in_array( $model, array( 'jsonindex', 'hybridindex' ), true );
 $json        = in_array( $model, array( 'json', 'jsonindex' ), true );
 
@@ -147,7 +152,7 @@ q( 'SET unique_checks = 0, foreign_key_checks = 0, autocommit = 0' );
 q( "DELETE FROM {$p}options WHERE option_name IN ('lang_languages', 'lang_db_version', 'WPLANG', 'active_plugins')" );
 q( "INSERT INTO {$p}options (option_name, option_value, autoload) VALUES ('WPLANG', " . esc( 'en_US' === $default ? '' : $default ) . ", 'on')" );
 q( "INSERT INTO {$p}options (option_name, option_value, autoload) VALUES ('lang_languages', " . esc( serialize( array_slice( $locales, 1 ) ) ) . ", 'on')" );
-q( "INSERT INTO {$p}options (option_name, option_value, autoload) VALUES ('active_plugins', " . esc( serialize( array( 'lang' => array( 'lang/lang.php' ), 'qtrad' => array( 'qtrad/qtrad.php' ) )[ $model ] ?? array() ) ) . ", 'on')" );
+q( "INSERT INTO {$p}options (option_name, option_value, autoload) VALUES ('active_plugins', " . esc( serialize( array( 'lang' => array( 'lang/lang.php' ), 'qtrad' => array( 'qtrad/qtrad.php' ), 'wpglobus' => array( 'wpglobus/wpglobus.php' ) )[ $model ] ?? array() ) ) . ", 'on')" );
 
 // Language versions generated, which is not the number of rows in the one-post models.
 q( "INSERT INTO {$p}options (option_name, option_value, autoload) VALUES ('bench_posts', '$total', 'off')" );
@@ -203,6 +208,30 @@ if ( 'qtrad' === $model ) {
 		'qtranslate_default_language'  => $codes[0],
 		'qtranslate_hide_untranslated' => '1',
 		'qtrad_slugs_present'          => '1',
+	);
+	foreach ( $options as $name => $value ) {
+		q( "INSERT INTO {$p}options (option_name, option_value, autoload) VALUES (" . esc( $name ) . ', ' . esc( $value ) . ", 'on')" );
+	}
+}
+
+/**
+ * WPGlobus language code of a locale: es_ES is es.
+ */
+function wpglobus_code( $locale ) {
+	return substr( $locale, 0, 2 );
+}
+
+if ( 'wpglobus' === $model ) {
+	// The settings a site saves under WPGlobus > Languages: the enabled
+	// languages (the first one is the default), their names and locales, and
+	// no URL prefix for the default language.
+	$codes   = array_map( 'wpglobus_code', $locales );
+	$names   = array_combine( $codes, array_map( 'ucfirst', $codes ) );
+	$options = array(
+		'wpglobus_option'                   => serialize( array( 'enabled_languages' => array_fill_keys( $codes, '1' ), 'hide_default_language' => true ) ),
+		'wpglobus_option_language_names'    => serialize( $names ),
+		'wpglobus_option_en_language_names' => serialize( $names ),
+		'wpglobus_option_locale'            => serialize( array_combine( $codes, $locales ) ),
 	);
 	foreach ( $options as $name => $value ) {
 		q( "INSERT INTO {$p}options (option_name, option_value, autoload) VALUES (" . esc( $name ) . ', ' . esc( $value ) . ", 'on')" );
@@ -426,6 +455,17 @@ while ( $id < $total ) {
 				}
 			}
 			$meta->add( array( $sid, '_qtrad_available_languages', '|' . implode( '|', array_map( 'qtrad_code', array_keys( $variants ) ) ) . '|' ) );
+		} elseif ( 'wpglobus' === $model ) {
+			// The strings the plugin writes: {:xx}text{:} per language, the default
+			// language first.
+			$title    = '';
+			$content  = '';
+			$variants = array( $default => $source ) + $variants;
+			foreach ( $variants as $locale => $v ) {
+				$code     = wpglobus_code( $locale );
+				$title   .= "{:$code}{$v['title']}{:}";
+				$content .= "{:$code}{$v['body']}{:}";
+			}
 		} elseif ( $json ) {
 			$i18n = array( 'title' => array(), 'content' => array(), 'slug' => array() );
 			foreach ( $variants as $locale => $v ) {
