@@ -7,7 +7,8 @@
  *     wp eval-file run.php
  *
  * BENCH_MODEL: mono | lang | taxonomy | table | postmeta | onepost | inline | langmeta | json |
- *              jsonindex | hybrid | hybridindex (see generate.php). Lang must be active for `lang` only.
+ *              jsonindex | hybrid | hybridindex | qtrad (see generate.php). Lang must be active for `lang`
+ *              only, and qTrad for `qtrad` only.
  * BENCH_CACHE: none  -> no persistent object cache; the object cache is
  *                       flushed before every run (a cold request).
  *              redis -> Redis drop-in installed; the cache is primed once and
@@ -21,7 +22,8 @@
 
 // phpcs:disable -- Benchmark script, not loaded by the plugin.
 
-global $wpdb, $languages;
+// eval-file may run this inside a function; the functions below read these two.
+global $wpdb, $languages, $default;
 
 $model = getenv( 'BENCH_MODEL' );
 $cache = getenv( 'BENCH_CACHE' ) ?: 'none';
@@ -32,6 +34,22 @@ if ( 'redis' === $cache && ! wp_using_ext_object_cache() ) {
 }
 if ( ( 'lang' === $model ) !== function_exists( 'lang_get_languages' ) ) {
 	WP_CLI::error( 'Lang must be active for the lang model only.' );
+}
+if ( ( 'qtrad' === $model ) !== function_exists( 'qtrad_current_language' ) ) {
+	WP_CLI::error( 'qTrad must be active for the qtrad model only.' );
+}
+if ( 'qtrad' === $model && function_exists( 'qtrad_language_index_ready' ) && ! qtrad_language_index_ready() ) {
+	// Since 1.14.5 the plugin indexes missing translations in a WP-Cron event,
+	// which does not run here. Built once per database, before anything is measured.
+	$start = microtime( true );
+	for ( $i = 0; $i < 100 && ! qtrad_language_index_ready(); $i++ ) {
+		do_action( 'qtrad_build_language_index' );
+	}
+	if ( ! qtrad_language_index_ready() ) {
+		WP_CLI::error( 'The qTrad index of missing translations could not be built.' );
+	}
+	$wpdb->query( 'ANALYZE TABLE ' . qtrad_language_index_table() );
+	WP_CLI::log( sprintf( 'qTrad index built in %.1f s', microtime( true ) - $start ) );
 }
 
 $languages = array_merge( array( 'en_US' ), (array) get_option( 'lang_languages', array() ) );
@@ -267,6 +285,9 @@ function bench_texts( $post, $locale ) {
 			$title   = json_decode( (string) $post->post_title_i18n, true );
 			$content = json_decode( (string) $post->post_content_i18n, true );
 			return array( $title[ $locale ] ?? $post->post_title, $content[ $locale ] ?? $post->post_content );
+		case 'qtrad':
+			$code = bench_qtrad_code( $locale );
+			return array( qtrad_use_language( $post->post_title, $code ), qtrad_use_language( $post->post_content, $code ) );
 	}
 	return array( $post->post_title, $post->post_content );
 }
@@ -309,6 +330,22 @@ function bench_index_write( $post, $locale, $slug ) {
 }
 
 /**
+ * qTrad language code of a locale: es_ES is es.
+ */
+function bench_qtrad_code( $locale ) {
+	return substr( $locale, 0, 2 );
+}
+
+/**
+ * Args of a listing in every language. qTrad filters every front-end listing by
+ * the current language when untranslated posts are hidden; this query var, which
+ * the plugin uses itself, leaves the query alone.
+ */
+function bench_all_args( array $args ) {
+	return 'qtrad' === getenv( 'BENCH_MODEL' ) ? $args + array( 'qtrad_language_probe' => 'all' ) : $args;
+}
+
+/**
  * Adds the language filter of the current model to WP_Query args.
  */
 function bench_lang_args( array $args, $locale ) {
@@ -340,6 +377,10 @@ function bench_lang_args( array $args, $locale ) {
 		case 'hybrid':
 		case 'hybridindex':
 			$args['bench_locale'] = $locale;
+			break;
+		case 'qtrad':
+			// The plugin filters by the language of the request.
+			qtrad_set_language( bench_qtrad_code( $locale ) );
 			break;
 	}
 	return $args;
@@ -373,6 +414,15 @@ function bench_slug_args( $slug, $locale ) {
 			$args['bench_locale'] = $locale;
 			$args['bench_slug']   = $slug;
 			return $args;
+		case 'qtrad':
+			// The plugin finds translated slugs by meta key and value too.
+			$args['meta_query'] = array(
+				array(
+					'key'   => 'qtranslate_slug_' . bench_qtrad_code( $locale ),
+					'value' => $slug,
+				),
+			);
+			return bench_all_args( $args );
 	}
 	$args['name'] = $slug;
 	return $args;
@@ -397,6 +447,7 @@ function bench_post_language( $post_id ) {
 		case 'jsonindex':
 		case 'hybrid':
 		case 'hybridindex':
+		case 'qtrad':
 			return 'en_US'; // The source language of every post in the data set.
 		case 'table':
 			return bench_table_rows( array( $post_id ) )[ $post_id ]['locale'] ?? '';
@@ -516,6 +567,20 @@ function bench_translations( $post_id ) {
 			}
 			return $translations;
 
+		case 'qtrad':
+			$post         = get_post( $post_id );
+			$translations = array();
+			$available    = qtrad_post_available_languages( $post );
+			foreach ( $GLOBALS['languages'] as $l ) {
+				$code = bench_qtrad_code( $l );
+				if ( in_array( $code, $available, true ) ) {
+					// What a language switcher needs: the slug in each language.
+					qtrad_slugs_post_name( $post, $code );
+					$translations[ $l ] = (int) $post_id;
+				}
+			}
+			return $translations;
+
 		case 'json':
 		case 'jsonindex':
 			$slugs = json_decode( (string) get_post( $post_id )->post_name_i18n, true ) ?: array();
@@ -578,6 +643,9 @@ function bench_counts() {
 			return lang_count_posts( 'post' );
 		case 'mono':
 			return wp_count_posts( 'post' );
+		case 'qtrad':
+			// The dashboard box: published posts missing each language.
+			return qtrad_overview_counts( 'post' );
 	}
 
 	$key    = 'counts:' . wp_cache_get_last_changed( 'posts' ) . ':' . wp_cache_get_last_changed( 'terms' );
@@ -661,6 +729,14 @@ function bench_update_shared( $source ) {
 				$texts = array_map( static fn( $text ) => $text . $image, json_decode( (string) $post->post_content_i18n, true ) ?: array() );
 				$GLOBALS['wpdb']->update( $GLOBALS['wpdb']->posts, array( 'post_content_i18n' => wp_json_encode( $texts, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES ) ), array( 'ID' => $id ) );
 				break;
+			case 'qtrad':
+				// One post, but the image is in the content of every language.
+				$texts = array_filter( qtrad_split( $post->post_content, null, false ), 'strlen' );
+				foreach ( $texts as $code => $text ) {
+					$texts[ $code ] = $text . $image;
+				}
+				$content = qtrad_join_content( $texts, 'comment', array_keys( $texts ) );
+				break;
 		}
 		$result  = wp_update_post( wp_slash( array( 'ID' => $id, 'post_content' => $content ) ), true );
 		if ( is_wp_error( $result ) ) {
@@ -675,7 +751,9 @@ function bench_update_shared( $source ) {
 
 /**
  * Markup of a page with 40 blocks, 10 of them images. $translated blocks have
- * text in every language; in `onepost` and the hybrid models those are containers with variants.
+ * text in every language; in `onepost` and the hybrid models those are containers
+ * with variants. In `qtrad` the whole page is repeated for every language, whatever
+ * $translated is.
  */
 function bench_page_markup( $translated, array $locales ) {
 	$text = str_repeat( 'Lorem ipsum dolor sit amet consectetur adipiscing elit. ', 5 );
@@ -692,6 +770,9 @@ function bench_page_markup( $translated, array $locales ) {
 		} else {
 			$out .= '<!-- wp:paragraph --><p>' . $text . '</p><!-- /wp:paragraph -->';
 		}
+	}
+	if ( 'qtrad' === getenv( 'BENCH_MODEL' ) ) {
+		return qtrad_join( array_fill_keys( array_map( 'bench_qtrad_code', $locales ), $out ), 'comment', null, true );
 	}
 	return $out;
 }
@@ -744,6 +825,9 @@ function bench_insert( $locale, $content = 'Benchmark content' ) {
 			$id                    = wp_insert_post( $postarr );
 			bench_index_write( get_post( $id ), $locale, get_post( $id )->post_name );
 			return $id;
+		case 'qtrad':
+			$postarr['qtrad_language'] = bench_qtrad_code( $locale );
+			return wp_insert_post( $postarr );
 		case 'taxonomy':
 			$id = wp_insert_post( $postarr );
 			wp_set_object_terms( $id, strtolower( $locale ), 'wp_language' );
@@ -833,6 +917,28 @@ function bench_create_translation( $source, $locale ) {
 		return wp_update_post( $update, true );
 	}
 
+	if ( 'qtrad' === getenv( 'BENCH_MODEL' ) ) {
+		// An update of one language only; the plugin keeps the others.
+		// It stores equal texts once, without markers, so the translation has to differ.
+		$from = bench_qtrad_code( $GLOBALS['default'] );
+		$code = bench_qtrad_code( $locale );
+		$id   = wp_update_post(
+			wp_slash(
+				array(
+					'ID'             => $src->ID,
+					'post_title'     => qtrad_use_language( $src->post_title, $from ) . " ($code)",
+					'post_content'   => qtrad_use_language( $src->post_content, $from ) . "<!-- wp:paragraph --><p>$code</p><!-- /wp:paragraph -->",
+					'qtrad_language' => $code,
+				)
+			),
+			true
+		);
+		if ( ! is_wp_error( $id ) ) {
+			update_post_meta( $id, "qtranslate_slug_$code", $src->post_name . '-' . $code );
+		}
+		return $id;
+	}
+
 	$id  = wp_insert_post(
 		array(
 			'post_type'    => $src->post_type,
@@ -905,6 +1011,9 @@ if ( $multilingual ) {
 			if ( $l !== $default && 'publish' === get_post_status( $id ) ) {
 				$slugs       = isset( get_post( $id )->post_name_i18n ) ? json_decode( get_post( $id )->post_name_i18n, true ) : array();
 				$slug        = $slugs[ $l ] ?? ( get_post_meta( $id, "_slug_$l", true ) ?: get_post( $id )->post_name );
+				if ( 'qtrad' === $model ) {
+					$slug = qtrad_slugs_post_name( get_post( $id ), bench_qtrad_code( $l ) );
+				}
 				$slug_locale = $l;
 				break 2;
 			}
@@ -913,7 +1022,7 @@ if ( $multilingual ) {
 }
 
 $reads = array(
-	'listing_all_languages'  => static fn() => new WP_Query( $listing ),
+	'listing_all_languages'  => static fn() => new WP_Query( bench_all_args( $listing ) ),
 	'listing'                => static fn() => new WP_Query( bench_lang_args( $listing, $locale ) ),
 	'listing_no_count'       => static fn() => new WP_Query( bench_lang_args( $listing + array( 'no_found_rows' => true ), $locale ) ),
 	'listing_default'        => static fn() => new WP_Query( bench_lang_args( $listing, $default ) ),
@@ -953,7 +1062,9 @@ $reads = array(
 // built once, outside of the measured code.
 foreach ( array( 'render_page_full' => 30, 'render_page_partial' => 6 ) as $case => $translated ) {
 	$markup         = bench_page_markup( $translated, $languages );
-	$reads[ $case ] = static fn() => do_blocks( $markup );
+	$reads[ $case ] = 'qtrad' === $model
+		? static fn() => do_blocks( qtrad_use_language( $markup, bench_qtrad_code( $locale ) ) )
+		: static fn() => do_blocks( $markup );
 }
 
 if ( $multilingual ) {
@@ -1199,12 +1310,14 @@ if ( $multilingual ) {
 
 	$load = static function () use ( $ids, $locale ) {
 		$q = new WP_Query(
-			array(
-				'post_type'      => 'post',
-				'post_status'    => 'any',
-				'post__in'       => $ids,
-				'posts_per_page' => 10,
-				'no_found_rows'  => true,
+			bench_all_args(
+				array(
+					'post_type'      => 'post',
+					'post_status'    => 'any',
+					'post__in'       => $ids,
+					'posts_per_page' => 10,
+					'no_found_rows'  => true,
+				)
 			)
 		);
 		foreach ( $q->posts as $post ) {

@@ -15,8 +15,31 @@ foreach ( file( $argv[1], FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES ) as $li
 	$rows[ $r['posts'] ][ $r['cache'] ][ $r['case'] ][ $r['model'] ] = $r;
 }
 
-$models = array( 'mono', 'lang', 'taxonomy', 'table', 'postmeta', 'onepost', 'inline', 'langmeta', 'json', 'jsonindex', 'hybrid', 'hybridindex' );
-$labels = array( 'Monolingual', 'Lang (column)', 'Taxonomy', 'Custom table', 'Post meta', 'One post: blocks', 'One post: inline', 'One post: meta', 'One post: JSON', 'One post: JSON + index', 'One post: meta + blocks', 'One post: meta + blocks + index' );
+$titles = array(
+	'mono'        => 'Monolingual',
+	'lang'        => 'Lang (column)',
+	'taxonomy'    => 'Taxonomy',
+	'table'       => 'Custom table',
+	'postmeta'    => 'Post meta',
+	'onepost'     => 'One post: blocks',
+	'inline'      => 'One post: inline',
+	'langmeta'    => 'One post: meta',
+	'json'        => 'One post: JSON',
+	'jsonindex'   => 'One post: JSON + index',
+	'hybrid'      => 'One post: meta + blocks',
+	'hybridindex' => 'One post: meta + blocks + index',
+	'qtrad'       => 'qTrad (one post)',
+);
+// Only the models in the results.
+$run = array();
+foreach ( $rows as $by_cache ) {
+	foreach ( $by_cache as $by_case ) {
+		foreach ( $by_case as $by_model ) {
+			$run += $by_model;
+		}
+	}
+}
+$models = array_keys( array_intersect_key( $titles, $run ) );
 $order  = array( 'listing_all_languages', 'listing', 'listing_no_count', 'listing_default', 'listing_page_50', 'admin_list', 'category', 'category_meta', 'search', 'counts_by_language', 'translations_of_post', 'single_by_slug', 'load_long_posts', 'listing_with_switcher', 'render_page_full', 'render_page_partial', 'insert_post', 'create_translation', 'update_shared' );
 
 function by_order( array $cases ) {
@@ -29,18 +52,6 @@ function cell( $r ) {
 	return null === $r ? '–' : number_format( $r['ms'], 1 ) . ' ms / ' . $r['queries'] . 'q';
 }
 
-// Only the models in the results file.
-$present = array();
-foreach ( $rows as $by_cache ) {
-	foreach ( $by_cache as $by_case ) {
-		foreach ( $by_case as $by_model ) {
-			$present += $by_model;
-		}
-	}
-}
-$labels = array_values( array_intersect_key( array_combine( $models, $labels ), $present ) );
-$models = array_values( array_intersect( $models, array_keys( $present ) ) );
-
 ksort( $rows );
 foreach ( $rows as $posts => $by_cache ) {
 	foreach ( array( 'none', 'redis' ) as $cache ) {
@@ -48,7 +59,7 @@ foreach ( $rows as $posts => $by_cache ) {
 			continue;
 		}
 		printf( "\n#### %s posts, %s\n\n", number_format( $posts ), 'none' === $cache ? 'no persistent object cache' : 'Redis (warm)' );
-		echo '| Case | ' . implode( ' | ', $labels ) . " |\n|---|" . str_repeat( '---:|', count( $labels ) ) . "\n";
+		echo '| Case | ' . implode( ' | ', array_intersect_key( $titles, $run ) ) . " |\n|---|" . str_repeat( '---:|', count( $models ) ) . "\n";
 		foreach ( by_order( $by_cache[ $cache ] ) as $case => $by_model ) {
 			$cells = array();
 			foreach ( $models as $m ) {

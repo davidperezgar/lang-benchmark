@@ -17,10 +17,11 @@ DBS=$(mysql -h127.0.0.1 -uroot -proot -N -e "SHOW DATABASES" | grep "^${PREFIX}"
 
 for db in $DBS; do
 	model=${db##*_}
-	skip=--skip-plugins=lang
-	if [ "$model" = lang ]; then
-		skip=
-	fi
+	case $model in
+		lang) skip=--skip-plugins=qtrad ;;
+		qtrad) skip=--skip-plugins=lang ;;
+		*) skip=--skip-plugins=lang,qtrad ;;
+	esac
 	for cache in none redis; do
 		if [ "$cache" = redis ]; then
 			cp "$DROPIN" "$WP_ROOT/wp-content/object-cache.php"
