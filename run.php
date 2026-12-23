@@ -37,6 +37,19 @@ if ( ( 'lang' === $model ) !== function_exists( 'lang_get_languages' ) ) {
 if ( ( 'qtrad' === $model ) !== function_exists( 'qtrad_current_language' ) ) {
 	WP_CLI::error( 'qTrad must be active for the qtrad model only.' );
 }
+if ( 'qtrad' === $model && function_exists( 'qtrad_language_index_ready' ) && ! qtrad_language_index_ready() ) {
+	// Since 1.14.5 the plugin indexes missing translations in a WP-Cron event,
+	// which does not run here. Built once per database, before anything is measured.
+	$start = microtime( true );
+	for ( $i = 0; $i < 100 && ! qtrad_language_index_ready(); $i++ ) {
+		do_action( 'qtrad_build_language_index' );
+	}
+	if ( ! qtrad_language_index_ready() ) {
+		WP_CLI::error( 'The qTrad index of missing translations could not be built.' );
+	}
+	$wpdb->query( 'ANALYZE TABLE ' . qtrad_language_index_table() );
+	WP_CLI::log( sprintf( 'qTrad index built in %.1f s', microtime( true ) - $start ) );
+}
 
 $languages = array_merge( array( 'en_US' ), (array) get_option( 'lang_languages', array() ) );
 $default   = $languages[0];

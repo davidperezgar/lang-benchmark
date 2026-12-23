@@ -10,7 +10,7 @@ Measures multilingual content models in WordPress, against a monolingual site an
 | `table` | row in a separate `wp_translations` table (`element_type`, `element_id`, `group_id`, `locale`) | `group_id` in that table | written in `run.php` |
 | `postmeta` | `_post_locale` meta row on every post | `wp_translation_group` term | written in `run.php` |
 | `onepost` | variants in a container block inside `post_content`; titles and slugs per language in post meta; `wp_language` terms for the set of languages available | none, there is one post | written in `run.php` |
-| `qtrad` | every language inside `post_title` and `post_content`, between language markers; slugs per language in post meta; one `_qtrad_available_languages` meta row lists the languages available | none, there is one post | [qTrad](https://wordpress.org/plugins/qtrad/) |
+| `qtrad` | every language inside `post_title` and `post_content`, between language markers; slugs per language in post meta; one `_qtrad_available_languages` meta row lists the languages available, and a `wp_qtrad_missing_translations` table (`language`, `post_id`) the missing ones | none, there is one post | [qTrad](https://wordpress.org/plugins/qtrad/) |
 
 The models other than Lang and qTrad are written in `run.php` the way a careful plugin would: translations of a listing loaded with a fixed number of queries, and object cache where it is cheap to add.
 
