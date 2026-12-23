@@ -19,8 +19,21 @@
  *             are variants inside the content, in a container block; titles
  *             and slugs per language are post meta, and `wp_language` terms
  *             hold the set of languages the post is available in.
+ *   inline    One post, every language inside each field between markers:
+ *             `[:en]Hello[:es]Hola[:]` in the title and the content. Slugs per
+ *             language are post meta.
+ *   langmeta  One post, the source language in the core fields and each
+ *             translation in post meta: `_title_{locale}`, `_content_{locale}`
+ *             and `_slug_{locale}`.
+ *   json      One post, the source language in the core fields and the
+ *             translations in a JSON column per field of `wp_posts`:
+ *             `{"es_ES":"Hola","fr_FR":"Bonjour"}`.
+ *   jsonindex `json`, plus an index table with a row per post and language
+ *             (status, date and slug), to filter by language and to resolve
+ *             slugs.
  *
- * --posts counts language versions, so `onepost` has fewer rows in wp_posts.
+ * --posts counts language versions, so the one-post models (`onepost` and the
+ * ones after it) have fewer rows in wp_posts.
  *
  * The content is the same in every model with the same --posts and
  * --languages (fixed random seed), so post IDs and results can be compared.
@@ -47,10 +60,13 @@ $num_langs = (int) ( $opts['languages'] ?? 0 );
 $model     = $opts['model'] ?? '';
 $p         = $opts['prefix'] ?? 'wp_';
 
-if ( ! $db || ! in_array( $model, array( 'mono', 'lang', 'taxonomy', 'table', 'postmeta', 'onepost' ), true ) || $total < 1 || $num_langs < 2 ) {
-	fwrite( STDERR, "Usage: php generate.php --db=NAME --posts=N --languages=N --model=mono|lang|taxonomy|table|postmeta|onepost\n" );
+if ( ! $db || ! in_array( $model, array( 'mono', 'lang', 'taxonomy', 'table', 'postmeta', 'onepost', 'inline', 'langmeta', 'json', 'jsonindex' ), true ) || $total < 1 || $num_langs < 2 ) {
+	fwrite( STDERR, "Usage: php generate.php --db=NAME --posts=N --languages=N --model=mono|lang|taxonomy|table|postmeta|onepost|inline|langmeta|json|jsonindex\n" );
 	exit( 1 );
 }
+
+$single_post = in_array( $model, array( 'onepost', 'inline', 'langmeta', 'json', 'jsonindex' ), true );
+$json        = in_array( $model, array( 'json', 'jsonindex' ), true );
 
 $all_locales = array( 'en_US', 'es_ES', 'fr_FR', 'de_DE', 'it_IT', 'pt_PT', 'nl_NL', 'ca', 'pl_PL', 'sv_SE' );
 $locales     = array_slice( $all_locales, 0, $num_langs );
@@ -123,7 +139,7 @@ q( "INSERT INTO {$p}options (option_name, option_value, autoload) VALUES ('WPLAN
 q( "INSERT INTO {$p}options (option_name, option_value, autoload) VALUES ('lang_languages', " . esc( serialize( array_slice( $locales, 1 ) ) ) . ", 'on')" );
 q( "INSERT INTO {$p}options (option_name, option_value, autoload) VALUES ('active_plugins', " . esc( serialize( 'lang' === $model ? array( 'lang/lang.php' ) : array() ) ) . ", 'on')" );
 
-// Language versions generated, which is not the number of rows in `onepost`.
+// Language versions generated, which is not the number of rows in the one-post models.
 q( "INSERT INTO {$p}options (option_name, option_value, autoload) VALUES ('bench_posts', '$total', 'off')" );
 
 if ( 'lang' === $model ) {
@@ -134,6 +150,31 @@ if ( 'lang' === $model ) {
 			ADD KEY type_status_locale_date (post_type, post_status, post_locale, post_date, ID)"
 	);
 	q( "INSERT INTO {$p}options (option_name, option_value, autoload) VALUES ('lang_db_version', '1', 'on')" );
+}
+
+if ( $json ) {
+	q(
+		"ALTER TABLE {$p}posts
+			ADD COLUMN post_title_i18n json NULL,
+			ADD COLUMN post_content_i18n json NULL,
+			ADD COLUMN post_name_i18n json NULL"
+	);
+}
+
+if ( 'jsonindex' === $model ) {
+	q(
+		"CREATE TABLE {$p}post_locales (
+			post_id bigint unsigned NOT NULL,
+			locale varchar(20) NOT NULL,
+			post_type varchar(20) NOT NULL,
+			post_status varchar(20) NOT NULL,
+			post_date datetime NOT NULL,
+			slug varchar(200) NOT NULL,
+			PRIMARY KEY (post_id, locale),
+			KEY type_status_locale_date (post_type, post_status, locale, post_date, post_id),
+			KEY slug_locale (slug(191), locale)
+		) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci"
+	);
 }
 
 if ( 'table' === $model ) {
@@ -196,9 +237,14 @@ $post_columns = array( 'ID', 'post_author', 'post_date', 'post_date_gmt', 'post_
 if ( 'lang' === $model ) {
 	$post_columns[] = 'post_locale';
 }
+if ( $json ) {
+	array_push( $post_columns, 'post_title_i18n', 'post_content_i18n', 'post_name_i18n' );
+}
 
 $posts = new Batch( "{$p}posts", $post_columns );
 $meta  = new Batch( "{$p}postmeta", array( 'post_id', 'meta_key', 'meta_value' ) );
+
+$index = 'jsonindex' === $model ? new Batch( "{$p}post_locales", array( 'post_id', 'locale', 'post_type', 'post_status', 'post_date', 'slug' ) ) : null;
 
 $words   = explode( ' ', 'lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore et dolore magna aliqua enim ad minim veniam quis nostrud exercitation ullamco laboris nisi aliquip ex ea commodo consequat' );
 $base_ts = strtotime( '2021-01-01 00:00:00' );
@@ -251,7 +297,7 @@ while ( $id < $total ) {
 		$body   = '<!-- wp:paragraph --><p>' . implode( ' ', array_map( fn() => $words[ mt_rand( 0, count( $words ) - 1 ) ], range( 1, 80 ) ) ) . '</p><!-- /wp:paragraph -->';
 		$views  = mt_rand( 0, 100000 );
 
-		if ( 'onepost' === $model ) {
+		if ( $single_post ) {
 			// Written below, once every language of the group is known.
 			$variants[ $locale ] = compact( 'id', 'status', 'date', 'title', 'body', 'views' );
 			continue;
@@ -294,19 +340,61 @@ while ( $id < $total ) {
 		// The post keeps the ID, title, status and date of the default language.
 		$source  = $variants[ $default ];
 		$sid     = $source['id'];
-		$content = '<!-- wp:bench/variants {"source":"' . $default . '"} -->';
-		foreach ( $variants as $locale => $v ) {
-			$content .= str_replace( array( '<!-- wp:paragraph -->', '<p>' ), array( '<!-- wp:paragraph {"lang":"' . $locale . '"} -->', '<p lang="' . $locale . '">' ), $v['body'] );
-			$tr->add( array( $sid, $lang_terms[ $locale ], 0 ) );
-			++$counts[ $lang_terms[ $locale ] ];
-			if ( $locale !== $default ) {
-				$meta->add( array( $sid, "_title_$locale", $v['title'] ) );
-				$meta->add( array( $sid, "_slug_$locale", "post-{$v['id']}" ) );
+		$title   = $source['title'];
+		$content = $source['body'];
+		$extra   = array();
+
+		if ( 'onepost' === $model ) {
+			$content = '<!-- wp:bench/variants {"source":"' . $default . '"} -->';
+			foreach ( $variants as $locale => $v ) {
+				$content .= str_replace( array( '<!-- wp:paragraph -->', '<p>' ), array( '<!-- wp:paragraph {"lang":"' . $locale . '"} -->', '<p lang="' . $locale . '">' ), $v['body'] );
+				$tr->add( array( $sid, $lang_terms[ $locale ], 0 ) );
+				++$counts[ $lang_terms[ $locale ] ];
+				if ( $locale !== $default ) {
+					$meta->add( array( $sid, "_title_$locale", $v['title'] ) );
+					$meta->add( array( $sid, "_slug_$locale", "post-{$v['id']}" ) );
+				}
+			}
+			$content .= '<!-- /wp:bench/variants -->';
+		} elseif ( 'inline' === $model ) {
+			$title   = '';
+			$content = '';
+			foreach ( $variants as $locale => $v ) {
+				$title   .= "[:$locale]" . $v['title'];
+				$content .= "[:$locale]" . $v['body'];
+				if ( $locale !== $default ) {
+					$meta->add( array( $sid, "_slug_$locale", "post-{$v['id']}" ) );
+				}
+			}
+			$title   .= '[:]';
+			$content .= '[:]';
+		} elseif ( 'langmeta' === $model ) {
+			foreach ( $variants as $locale => $v ) {
+				if ( $locale !== $default ) {
+					$meta->add( array( $sid, "_title_$locale", $v['title'] ) );
+					$meta->add( array( $sid, "_content_$locale", $v['body'] ) );
+					$meta->add( array( $sid, "_slug_$locale", "post-{$v['id']}" ) );
+				}
+			}
+		} elseif ( $json ) {
+			$i18n = array( 'title' => array(), 'content' => array(), 'slug' => array() );
+			foreach ( $variants as $locale => $v ) {
+				if ( $locale !== $default ) {
+					$i18n['title'][ $locale ]   = $v['title'];
+					$i18n['content'][ $locale ] = $v['body'];
+					$i18n['slug'][ $locale ]    = "post-{$v['id']}";
+				}
+				if ( $index ) {
+					$index->add( array( $sid, $locale, $post_type, $source['status'], $source['date'], "post-{$v['id']}" ) );
+				}
+			}
+			// No translations: an empty object, as Batch does not write NULL.
+			foreach ( $i18n as $values ) {
+				$extra[] = json_encode( (object) $values, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
 			}
 		}
-		$content .= '<!-- /wp:bench/variants -->';
 
-		$posts->add( array( $sid, 1, $source['date'], $source['date'], $content, $source['title'], '', $source['status'], "post-$sid", '', '', $source['date'], $source['date'], '', "http://localhost/?p=$sid", $post_type ) );
+		$posts->add( array( $sid, 1, $source['date'], $source['date'], $content, $title, '', $source['status'], "post-$sid", '', '', $source['date'], $source['date'], '', "http://localhost/?p=$sid", $post_type, ...$extra ) );
 		$meta->add( array( $sid, 'featured', $featured ) );
 		$meta->add( array( $sid, 'views', $source['views'] ) );
 		$meta->add( array( $sid, '_edit_last', '1' ) );
@@ -324,11 +412,11 @@ foreach ( $tt_rows as $tid => $row ) {
 	$tt->add( $row );
 }
 
-foreach ( array_filter( array( $posts, $meta, $terms, $tt, $tr, $trans ) ) as $batch ) {
+foreach ( array_filter( array( $posts, $meta, $terms, $tt, $tr, $trans, $index ) ) as $batch ) {
 	$batch->flush();
 }
 
 q( 'COMMIT' );
-q( "ANALYZE TABLE {$p}posts, {$p}postmeta, {$p}terms, {$p}term_taxonomy, {$p}term_relationships" . ( $trans ? ", {$p}translations" : '' ) );
+q( "ANALYZE TABLE {$p}posts, {$p}postmeta, {$p}terms, {$p}term_taxonomy, {$p}term_relationships" . ( $trans ? ", {$p}translations" : '' ) . ( $index ? ", {$p}post_locales" : '' ) );
 
 printf( "%s: %d posts, %d translation groups, %d languages, model %s (%.1fs)\n", $db, $id, $groups, $num_langs, $model, microtime( true ) - $start );
