@@ -15,7 +15,25 @@ foreach ( file( $argv[1], FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES ) as $li
 	$rows[ $r['posts'] ][ $r['cache'] ][ $r['case'] ][ $r['model'] ] = $r;
 }
 
-$models = array( 'mono', 'lang', 'taxonomy', 'table', 'postmeta', 'onepost' );
+$titles = array(
+	'mono'     => 'Monolingual',
+	'lang'     => 'Lang (column)',
+	'taxonomy' => 'Taxonomy model',
+	'table'    => 'Custom-table model',
+	'postmeta' => 'Post meta model',
+	'onepost'  => 'One-post model',
+	'qtrad'    => 'qTrad (one post)',
+);
+// Only the models in the results.
+$run = array();
+foreach ( $rows as $by_cache ) {
+	foreach ( $by_cache as $by_case ) {
+		foreach ( $by_case as $by_model ) {
+			$run += $by_model;
+		}
+	}
+}
+$models = array_keys( array_intersect_key( $titles, $run ) );
 $order  = array( 'listing_all_languages', 'listing', 'listing_no_count', 'listing_default', 'listing_page_50', 'admin_list', 'category', 'category_meta', 'search', 'counts_by_language', 'translations_of_post', 'listing_with_switcher', 'render_page_full', 'render_page_partial', 'insert_post', 'create_translation', 'update_shared' );
 
 function by_order( array $cases ) {
@@ -35,7 +53,7 @@ foreach ( $rows as $posts => $by_cache ) {
 			continue;
 		}
 		printf( "\n#### %s posts, %s\n\n", number_format( $posts ), 'none' === $cache ? 'no persistent object cache' : 'Redis (warm)' );
-		echo "| Case | Monolingual | Lang (column) | Taxonomy model | Custom-table model | Post meta model | One-post model |\n|---|---:|---:|---:|---:|---:|---:|\n";
+		echo '| Case | ' . implode( ' | ', array_intersect_key( $titles, $run ) ) . " |\n|---|" . str_repeat( '---:|', count( $models ) ) . "\n";
 		foreach ( by_order( $by_cache[ $cache ] ) as $case => $by_model ) {
 			$cells = array();
 			foreach ( $models as $m ) {
