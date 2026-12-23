@@ -19,15 +19,20 @@
  *             are variants inside the content, in a container block; titles
  *             and slugs per language are post meta, and `wp_language` terms
  *             hold the set of languages the post is available in.
+ *   qtrad     One-post model of the qTrad plugin: title and content hold every
+ *             language between language markers, slugs per language are post
+ *             meta, and one meta row lists the languages the post has text in.
+ *             The plugin is active.
  *
- * --posts counts language versions, so `onepost` has fewer rows in wp_posts.
+ * --posts counts language versions, so `onepost` and `qtrad` have fewer rows in
+ * wp_posts.
  *
  * The content is the same in every model with the same --posts and
  * --languages (fixed random seed), so post IDs and results can be compared.
  *
  * Writes to MySQL directly (mysqli): inserting 100,000 posts through
  * wp_insert_post() takes hours. The source database must be a fresh
- * WordPress install without Lang active; its tables, options and users are
+ * WordPress install without Lang or qTrad active; its tables, options and users are
  * copied.
  *
  * @package Lang
@@ -47,8 +52,8 @@ $num_langs = (int) ( $opts['languages'] ?? 0 );
 $model     = $opts['model'] ?? '';
 $p         = $opts['prefix'] ?? 'wp_';
 
-if ( ! $db || ! in_array( $model, array( 'mono', 'lang', 'taxonomy', 'table', 'postmeta', 'onepost' ), true ) || $total < 1 || $num_langs < 2 ) {
-	fwrite( STDERR, "Usage: php generate.php --db=NAME --posts=N --languages=N --model=mono|lang|taxonomy|table|postmeta|onepost\n" );
+if ( ! $db || ! in_array( $model, array( 'mono', 'lang', 'taxonomy', 'table', 'postmeta', 'onepost', 'qtrad' ), true ) || $total < 1 || $num_langs < 2 ) {
+	fwrite( STDERR, "Usage: php generate.php --db=NAME --posts=N --languages=N --model=mono|lang|taxonomy|table|postmeta|onepost|qtrad\n" );
 	exit( 1 );
 }
 
@@ -121,9 +126,9 @@ q( 'SET unique_checks = 0, foreign_key_checks = 0, autocommit = 0' );
 q( "DELETE FROM {$p}options WHERE option_name IN ('lang_languages', 'lang_db_version', 'WPLANG', 'active_plugins')" );
 q( "INSERT INTO {$p}options (option_name, option_value, autoload) VALUES ('WPLANG', " . esc( 'en_US' === $default ? '' : $default ) . ", 'on')" );
 q( "INSERT INTO {$p}options (option_name, option_value, autoload) VALUES ('lang_languages', " . esc( serialize( array_slice( $locales, 1 ) ) ) . ", 'on')" );
-q( "INSERT INTO {$p}options (option_name, option_value, autoload) VALUES ('active_plugins', " . esc( serialize( 'lang' === $model ? array( 'lang/lang.php' ) : array() ) ) . ", 'on')" );
+q( "INSERT INTO {$p}options (option_name, option_value, autoload) VALUES ('active_plugins', " . esc( serialize( array( 'lang' => array( 'lang/lang.php' ), 'qtrad' => array( 'qtrad/qtrad.php' ) )[ $model ] ?? array() ) ) . ", 'on')" );
 
-// Language versions generated, which is not the number of rows in `onepost`.
+// Language versions generated, which is not the number of rows in `onepost` and `qtrad`.
 q( "INSERT INTO {$p}options (option_name, option_value, autoload) VALUES ('bench_posts', '$total', 'off')" );
 
 if ( 'lang' === $model ) {
@@ -134,6 +139,28 @@ if ( 'lang' === $model ) {
 			ADD KEY type_status_locale_date (post_type, post_status, post_locale, post_date, ID)"
 	);
 	q( "INSERT INTO {$p}options (option_name, option_value, autoload) VALUES ('lang_db_version', '1', 'on')" );
+}
+
+/**
+ * qTrad language code of a locale: es_ES is es.
+ */
+function qtrad_code( $locale ) {
+	return substr( $locale, 0, 2 );
+}
+
+if ( 'qtrad' === $model ) {
+	// The settings a site saves under Settings > Languages, with "Hide posts
+	// that have no translation" on, so listings are filtered by language.
+	$codes   = array_map( 'qtrad_code', $locales );
+	$options = array(
+		'qtranslate_enabled_languages' => serialize( $codes ),
+		'qtranslate_default_language'  => $codes[0],
+		'qtranslate_hide_untranslated' => '1',
+		'qtrad_slugs_present'          => '1',
+	);
+	foreach ( $options as $name => $value ) {
+		q( "INSERT INTO {$p}options (option_name, option_value, autoload) VALUES (" . esc( $name ) . ', ' . esc( $value ) . ", 'on')" );
+	}
 }
 
 if ( 'table' === $model ) {
@@ -251,7 +278,7 @@ while ( $id < $total ) {
 		$body   = '<!-- wp:paragraph --><p>' . implode( ' ', array_map( fn() => $words[ mt_rand( 0, count( $words ) - 1 ) ], range( 1, 80 ) ) ) . '</p><!-- /wp:paragraph -->';
 		$views  = mt_rand( 0, 100000 );
 
-		if ( 'onepost' === $model ) {
+		if ( in_array( $model, array( 'onepost', 'qtrad' ), true ) ) {
 			// Written below, once every language of the group is known.
 			$variants[ $locale ] = compact( 'id', 'status', 'date', 'title', 'body', 'views' );
 			continue;
@@ -294,8 +321,26 @@ while ( $id < $total ) {
 		// The post keeps the ID, title, status and date of the default language.
 		$source  = $variants[ $default ];
 		$sid     = $source['id'];
+		$title   = $source['title'];
 		$content = '<!-- wp:bench/variants {"source":"' . $default . '"} -->';
-		foreach ( $variants as $locale => $v ) {
+		if ( 'qtrad' === $model ) {
+			// The same strings the plugin writes: every language between comment
+			// markers, and the list of languages with text.
+			$title   = '';
+			$content = '';
+			ksort( $variants ); // The plugin's order: the default language, then by native name.
+			$variants = array( $default => $source ) + $variants;
+			foreach ( $variants as $locale => $v ) {
+				$code     = qtrad_code( $locale );
+				$title   .= "<!--:$code-->{$v['title']}<!--:-->";
+				$content .= "<!--:$code-->{$v['body']}<!--:-->";
+				if ( $locale !== $default ) {
+					$meta->add( array( $sid, "qtranslate_slug_$code", "post-{$v['id']}" ) );
+				}
+			}
+			$meta->add( array( $sid, '_qtrad_available_languages', '|' . implode( '|', array_map( 'qtrad_code', array_keys( $variants ) ) ) . '|' ) );
+		}
+		foreach ( 'onepost' === $model ? $variants : array() as $locale => $v ) {
 			$content .= str_replace( array( '<!-- wp:paragraph -->', '<p>' ), array( '<!-- wp:paragraph {"lang":"' . $locale . '"} -->', '<p lang="' . $locale . '">' ), $v['body'] );
 			$tr->add( array( $sid, $lang_terms[ $locale ], 0 ) );
 			++$counts[ $lang_terms[ $locale ] ];
@@ -304,9 +349,11 @@ while ( $id < $total ) {
 				$meta->add( array( $sid, "_slug_$locale", "post-{$v['id']}" ) );
 			}
 		}
-		$content .= '<!-- /wp:bench/variants -->';
+		if ( 'onepost' === $model ) {
+			$content .= '<!-- /wp:bench/variants -->';
+		}
 
-		$posts->add( array( $sid, 1, $source['date'], $source['date'], $content, $source['title'], '', $source['status'], "post-$sid", '', '', $source['date'], $source['date'], '', "http://localhost/?p=$sid", $post_type ) );
+		$posts->add( array( $sid, 1, $source['date'], $source['date'], $content, $title, '', $source['status'], "post-$sid", '', '', $source['date'], $source['date'], '', "http://localhost/?p=$sid", $post_type ) );
 		$meta->add( array( $sid, 'featured', $featured ) );
 		$meta->add( array( $sid, 'views', $source['views'] ) );
 		$meta->add( array( $sid, '_edit_last', '1' ) );
