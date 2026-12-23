@@ -31,6 +31,11 @@
  *   jsonindex `json`, plus an index table with a row per post and language
  *             (status, date and slug), to filter by language and to resolve
  *             slugs.
+ *   hybrid    One post: titles and slugs per language in post meta, as
+ *             `langmeta`, and the languages of the content as variants inside
+ *             its blocks, as `onepost`. The title meta tells which languages a
+ *             post has.
+ *   hybridindex `hybrid`, plus the index table of `jsonindex`.
  *
  * --posts counts language versions, so the one-post models (`onepost` and the
  * ones after it) have fewer rows in wp_posts.
@@ -60,12 +65,13 @@ $num_langs = (int) ( $opts['languages'] ?? 0 );
 $model     = $opts['model'] ?? '';
 $p         = $opts['prefix'] ?? 'wp_';
 
-if ( ! $db || ! in_array( $model, array( 'mono', 'lang', 'taxonomy', 'table', 'postmeta', 'onepost', 'inline', 'langmeta', 'json', 'jsonindex' ), true ) || $total < 1 || $num_langs < 2 ) {
-	fwrite( STDERR, "Usage: php generate.php --db=NAME --posts=N --languages=N --model=mono|lang|taxonomy|table|postmeta|onepost|inline|langmeta|json|jsonindex\n" );
+if ( ! $db || ! in_array( $model, array( 'mono', 'lang', 'taxonomy', 'table', 'postmeta', 'onepost', 'inline', 'langmeta', 'json', 'jsonindex', 'hybrid', 'hybridindex' ), true ) || $total < 1 || $num_langs < 2 ) {
+	fwrite( STDERR, "Usage: php generate.php --db=NAME --posts=N --languages=N --model=mono|lang|taxonomy|table|postmeta|onepost|inline|langmeta|json|jsonindex|hybrid|hybridindex\n" );
 	exit( 1 );
 }
 
-$single_post = in_array( $model, array( 'onepost', 'inline', 'langmeta', 'json', 'jsonindex' ), true );
+$single_post = in_array( $model, array( 'onepost', 'inline', 'langmeta', 'json', 'jsonindex', 'hybrid', 'hybridindex' ), true );
+$has_index   = in_array( $model, array( 'jsonindex', 'hybridindex' ), true );
 $json        = in_array( $model, array( 'json', 'jsonindex' ), true );
 
 $all_locales = array( 'en_US', 'es_ES', 'fr_FR', 'de_DE', 'it_IT', 'pt_PT', 'nl_NL', 'ca', 'pl_PL', 'sv_SE' );
@@ -161,7 +167,7 @@ if ( $json ) {
 	);
 }
 
-if ( 'jsonindex' === $model ) {
+if ( $has_index ) {
 	q(
 		"CREATE TABLE {$p}post_locales (
 			post_id bigint unsigned NOT NULL,
@@ -244,7 +250,7 @@ if ( $json ) {
 $posts = new Batch( "{$p}posts", $post_columns );
 $meta  = new Batch( "{$p}postmeta", array( 'post_id', 'meta_key', 'meta_value' ) );
 
-$index = 'jsonindex' === $model ? new Batch( "{$p}post_locales", array( 'post_id', 'locale', 'post_type', 'post_status', 'post_date', 'slug' ) ) : null;
+$index = $has_index ? new Batch( "{$p}post_locales", array( 'post_id', 'locale', 'post_type', 'post_status', 'post_date', 'slug' ) ) : null;
 
 $words   = explode( ' ', 'lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore et dolore magna aliqua enim ad minim veniam quis nostrud exercitation ullamco laboris nisi aliquip ex ea commodo consequat' );
 $base_ts = strtotime( '2021-01-01 00:00:00' );
@@ -344,12 +350,14 @@ while ( $id < $total ) {
 		$content = $source['body'];
 		$extra   = array();
 
-		if ( 'onepost' === $model ) {
+		if ( in_array( $model, array( 'onepost', 'hybrid', 'hybridindex' ), true ) ) {
 			$content = '<!-- wp:bench/variants {"source":"' . $default . '"} -->';
 			foreach ( $variants as $locale => $v ) {
 				$content .= str_replace( array( '<!-- wp:paragraph -->', '<p>' ), array( '<!-- wp:paragraph {"lang":"' . $locale . '"} -->', '<p lang="' . $locale . '">' ), $v['body'] );
-				$tr->add( array( $sid, $lang_terms[ $locale ], 0 ) );
-				++$counts[ $lang_terms[ $locale ] ];
+				if ( $lang_terms ) {
+					$tr->add( array( $sid, $lang_terms[ $locale ], 0 ) );
+					++$counts[ $lang_terms[ $locale ] ];
+				}
 				if ( $locale !== $default ) {
 					$meta->add( array( $sid, "_title_$locale", $v['title'] ) );
 					$meta->add( array( $sid, "_slug_$locale", "post-{$v['id']}" ) );
@@ -384,13 +392,16 @@ while ( $id < $total ) {
 					$i18n['content'][ $locale ] = $v['body'];
 					$i18n['slug'][ $locale ]    = "post-{$v['id']}";
 				}
-				if ( $index ) {
-					$index->add( array( $sid, $locale, $post_type, $source['status'], $source['date'], "post-{$v['id']}" ) );
-				}
 			}
 			// No translations: an empty object, as Batch does not write NULL.
 			foreach ( $i18n as $values ) {
 				$extra[] = json_encode( (object) $values, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
+			}
+		}
+
+		if ( $index ) {
+			foreach ( $variants as $locale => $v ) {
+				$index->add( array( $sid, $locale, $post_type, $source['status'], $source['date'], "post-{$v['id']}" ) );
 			}
 		}
 

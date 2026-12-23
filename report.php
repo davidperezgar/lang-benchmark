@@ -15,8 +15,8 @@ foreach ( file( $argv[1], FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES ) as $li
 	$rows[ $r['posts'] ][ $r['cache'] ][ $r['case'] ][ $r['model'] ] = $r;
 }
 
-$models = array( 'mono', 'lang', 'taxonomy', 'table', 'postmeta', 'onepost', 'inline', 'langmeta', 'json', 'jsonindex' );
-$labels = array( 'Monolingual', 'Lang (column)', 'Taxonomy', 'Custom table', 'Post meta', 'One post: blocks', 'One post: inline', 'One post: meta', 'One post: JSON', 'One post: JSON + index' );
+$models = array( 'mono', 'lang', 'taxonomy', 'table', 'postmeta', 'onepost', 'inline', 'langmeta', 'json', 'jsonindex', 'hybrid', 'hybridindex' );
+$labels = array( 'Monolingual', 'Lang (column)', 'Taxonomy', 'Custom table', 'Post meta', 'One post: blocks', 'One post: inline', 'One post: meta', 'One post: JSON', 'One post: JSON + index', 'One post: meta + blocks', 'One post: meta + blocks + index' );
 $order  = array( 'listing_all_languages', 'listing', 'listing_no_count', 'listing_default', 'listing_page_50', 'admin_list', 'category', 'category_meta', 'search', 'counts_by_language', 'translations_of_post', 'single_by_slug', 'load_long_posts', 'listing_with_switcher', 'render_page_full', 'render_page_partial', 'insert_post', 'create_translation', 'update_shared' );
 
 function by_order( array $cases ) {

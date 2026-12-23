@@ -1,6 +1,6 @@
 # Lang benchmark
 
-Measures multilingual content models in WordPress, against a monolingual site and eight other ways a plugin can store languages, on the same content. Results and conclusions: [docs/benchmark.md](https://github.com/davidperezgar/lang/blob/main/docs/benchmark.md) in the Lang repository, also copied in [RESULTS.md](RESULTS.md). The post meta and one-post models were added later: [RESULTS-2026-12-21.md](RESULTS-2026-12-21.md) compares all six. Four more one-post models (inline markers, post meta, JSON columns, JSON columns with an index table) are in [RESULTS-2026-12-23.md](RESULTS-2026-12-23.md).
+Measures multilingual content models in WordPress, against a monolingual site and ten other ways a plugin can store languages, on the same content. Results and conclusions: [docs/benchmark.md](https://github.com/davidperezgar/lang/blob/main/docs/benchmark.md) in the Lang repository, also copied in [RESULTS.md](RESULTS.md). The post meta and one-post models were added later: [RESULTS-2026-12-21.md](RESULTS-2026-12-21.md) compares all six. Six more one-post models (inline markers, post meta, JSON columns, and post meta with block variants, the last two also with an index table) are in [RESULTS-2026-12-23.md](RESULTS-2026-12-23.md).
 
 | Model | Language of a post | Translation group | Plugin |
 |---|---|---|---|
@@ -14,6 +14,8 @@ Measures multilingual content models in WordPress, against a monolingual site an
 | `langmeta` | source in the core fields; `_title_{locale}`, `_content_{locale}` and `_slug_{locale}` post meta | none, there is one post | written in `run.php` |
 | `json` | source in the core fields; one JSON column per translated field in `wp_posts` | none, there is one post | written in `run.php` |
 | `jsonindex` | `json`, plus a `wp_post_locales` table with a row per post and language | none, there is one post | written in `run.php` |
+| `hybrid` | titles and slugs as in `langmeta`, content as in `onepost`; the title meta tells the languages available | none, there is one post | written in `run.php` |
+| `hybridindex` | `hybrid`, plus the `wp_post_locales` table | none, there is one post | written in `run.php` |
 
 The models other than Lang are written in `run.php` the way a careful plugin would: translations of a listing loaded with a fixed number of queries, and object cache where it is cheap to add.
 
@@ -36,7 +38,7 @@ The models other than Lang are written in `run.php` the way a careful plugin wou
 ```sh
 # 1. Generate the databases (copies the schema, options and users of `benchsrc`).
 for n in 100000 500000; do
-  for m in mono lang taxonomy table postmeta onepost inline langmeta json jsonindex; do
+  for m in mono lang taxonomy table postmeta onepost inline langmeta json jsonindex hybrid hybridindex; do
     php generate.php --source=benchsrc --db=bench_$((n/1000))k_$m --posts=$n --languages=5 --model=$m
   done
 done

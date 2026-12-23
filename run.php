@@ -7,7 +7,7 @@
  *     wp eval-file run.php
  *
  * BENCH_MODEL: mono | lang | taxonomy | table | postmeta | onepost | inline | langmeta | json |
- *              jsonindex (see generate.php). Lang must be active for `lang` only.
+ *              jsonindex | hybrid | hybridindex (see generate.php). Lang must be active for `lang` only.
  * BENCH_CACHE: none  -> no persistent object cache; the object cache is
  *                       flushed before every run (a cold request).
  *              redis -> Redis drop-in installed; the cache is primed once and
@@ -46,6 +46,13 @@ $n_posts   = (int) get_option( 'bench_posts' );
 // would: batch loading in loops, object cache where it is cheap to add.
 // ---------------------------------------------------------------------------
 
+/**
+ * Models with the languages of the content as variants inside its blocks.
+ */
+function bench_has_variants() {
+	return in_array( getenv( 'BENCH_MODEL' ), array( 'onepost', 'hybrid', 'hybridindex' ), true );
+}
+
 $model_taxonomies = array(
 	'taxonomy' => array( 'wp_language', 'wp_translation_group' ),
 	'postmeta' => array( 'wp_translation_group' ),
@@ -66,7 +73,7 @@ if ( isset( $model_taxonomies[ $model ] ) ) {
 	}
 }
 
-if ( 'onepost' === $model ) {
+if ( bench_has_variants() ) {
 	// Renders the variant of the current language, or the source variant when
 	// there is no translation. The other variants are parsed, not rendered.
 	add_filter(
@@ -117,7 +124,7 @@ if ( 'table' === $model ) {
 	);
 }
 
-if ( in_array( $model, array( 'inline', 'langmeta', 'json', 'jsonindex' ), true ) ) {
+if ( in_array( $model, array( 'inline', 'langmeta', 'json', 'jsonindex', 'hybrid', 'hybridindex' ), true ) ) {
 	add_filter( 'posts_clauses', 'bench_single_post_clauses', 10, 2 );
 	add_filter( 'posts_search', 'bench_single_post_search', 10, 2 );
 }
@@ -133,7 +140,7 @@ function bench_json_path( $locale ) {
  * Models with every language in one post: filters by language
  * (`bench_locale`) and resolves a translated slug (`bench_slug`).
  *
- * In `langmeta` and `json` the source language is in the core fields of every
+ * Except in `inline`, the source language is in the core fields of every
  * post, so listings in that language need no filter.
  */
 function bench_single_post_clauses( $clauses, $query ) {
@@ -157,8 +164,9 @@ function bench_single_post_clauses( $clauses, $query ) {
 			break;
 
 		case 'langmeta':
+		case 'hybrid':
 			$clauses['join'] .= $wpdb->prepare( " INNER JOIN {$wpdb->postmeta} bench_title ON bench_title.post_id = {$wpdb->posts}.ID AND bench_title.meta_key = %s", "_title_$locale" );
-			if ( $query->get( 's' ) ) {
+			if ( 'langmeta' === $model && $query->get( 's' ) ) {
 				$clauses['join'] .= $wpdb->prepare( " INNER JOIN {$wpdb->postmeta} bench_content ON bench_content.post_id = {$wpdb->posts}.ID AND bench_content.meta_key = %s", "_content_$locale" );
 			}
 			break;
@@ -171,6 +179,7 @@ function bench_single_post_clauses( $clauses, $query ) {
 			break;
 
 		case 'jsonindex':
+		case 'hybridindex':
 			// The index table repeats what listings filter and sort by.
 			foreach ( array( 'where', 'orderby' ) as $clause ) {
 				$clauses[ $clause ] = str_replace(
@@ -191,13 +200,14 @@ function bench_single_post_clauses( $clauses, $query ) {
 
 /**
  * Searches the title and the content of the language of the query. `inline`
- * cannot: its fields are searched as they are, in every language.
+ * and the hybrid models cannot: the content is searched as it is, in every
+ * language.
  */
 function bench_single_post_search( $search, $query ) {
 	global $wpdb;
 
 	$locale = $query->get( 'bench_locale' );
-	if ( ! $locale || $GLOBALS['languages'][0] === $locale || 'inline' === getenv( 'BENCH_MODEL' ) ) {
+	if ( ! $locale || $GLOBALS['languages'][0] === $locale || 'inline' === getenv( 'BENCH_MODEL' ) || bench_has_variants() ) {
 		return $search;
 	}
 
@@ -247,6 +257,8 @@ function bench_texts( $post, $locale ) {
 			$content = bench_inline_split( $post->post_content );
 			return array( $title[ $locale ] ?? reset( $title ), $content[ $locale ] ?? reset( $content ) );
 		case 'onepost':
+		case 'hybrid':
+		case 'hybridindex':
 			return array( get_post_meta( $post->ID, "_title_$locale", true ) ?: $post->post_title, $post->post_content );
 		case 'langmeta':
 			return array( get_post_meta( $post->ID, "_title_$locale", true ) ?: $post->post_title, get_post_meta( $post->ID, "_content_$locale", true ) ?: $post->post_content );
@@ -276,12 +288,12 @@ function bench_json_write( $post, array $values, $locale ) {
 }
 
 /**
- * `jsonindex` model: writes the row of a language in the index table.
+ * Models with an index table: writes the row of a language in the index table.
  */
-function bench_json_index( $post, $locale, $slug ) {
+function bench_index_write( $post, $locale, $slug ) {
 	global $wpdb;
 
-	if ( 'jsonindex' === getenv( 'BENCH_MODEL' ) ) {
+	if ( in_array( getenv( 'BENCH_MODEL' ), array( 'jsonindex', 'hybridindex' ), true ) ) {
 		$wpdb->replace(
 			"{$wpdb->prefix}post_locales",
 			array(
@@ -325,6 +337,8 @@ function bench_lang_args( array $args, $locale ) {
 		case 'langmeta':
 		case 'json':
 		case 'jsonindex':
+		case 'hybrid':
+		case 'hybridindex':
 			$args['bench_locale'] = $locale;
 			break;
 	}
@@ -345,6 +359,7 @@ function bench_slug_args( $slug, $locale ) {
 		case 'onepost':
 		case 'inline':
 		case 'langmeta':
+		case 'hybrid':
 			$args['meta_query'] = array(
 				array(
 					'key'   => "_slug_$locale",
@@ -354,6 +369,7 @@ function bench_slug_args( $slug, $locale ) {
 			return $args;
 		case 'json':
 		case 'jsonindex':
+		case 'hybridindex':
 			$args['bench_locale'] = $locale;
 			$args['bench_slug']   = $slug;
 			return $args;
@@ -379,6 +395,8 @@ function bench_post_language( $post_id ) {
 		case 'langmeta':
 		case 'json':
 		case 'jsonindex':
+		case 'hybrid':
+		case 'hybridindex':
 			return 'en_US'; // The source language of every post in the data set.
 		case 'table':
 			return bench_table_rows( array( $post_id ) )[ $post_id ]['locale'] ?? '';
@@ -488,6 +506,8 @@ function bench_translations( $post_id ) {
 			return $translations;
 
 		case 'langmeta':
+		case 'hybrid':
+		case 'hybridindex':
 			$translations = array( $GLOBALS['languages'][0] => (int) $post_id );
 			foreach ( $GLOBALS['languages'] as $l ) {
 				if ( get_post_meta( $post_id, "_slug_$l", true ) ) {
@@ -583,6 +603,8 @@ function bench_counts() {
 			'jsonindex' => "SELECT locale, post_status, COUNT(*) n FROM {$wpdb->prefix}post_locales
 				WHERE post_type = 'post' GROUP BY locale, post_status",
 		);
+		$sql['hybrid']      = $sql['langmeta'];
+		$sql['hybridindex'] = $sql['jsonindex'];
 		foreach ( array( 'inline', 'json' ) as $m ) {
 			$sums = array();
 			foreach ( $GLOBALS['languages'] as $l ) {
@@ -653,7 +675,7 @@ function bench_update_shared( $source ) {
 
 /**
  * Markup of a page with 40 blocks, 10 of them images. $translated blocks have
- * text in every language; in `onepost` those are containers with variants.
+ * text in every language; in `onepost` and the hybrid models those are containers with variants.
  */
 function bench_page_markup( $translated, array $locales ) {
 	$text = str_repeat( 'Lorem ipsum dolor sit amet consectetur adipiscing elit. ', 5 );
@@ -661,7 +683,7 @@ function bench_page_markup( $translated, array $locales ) {
 	for ( $i = 0; $i < 40; $i++ ) {
 		if ( $i % 4 === 3 ) {
 			$out .= '<!-- wp:image --><figure class="wp-block-image"><img src="http://localhost/' . $i . '.jpg" alt=""/></figure><!-- /wp:image -->';
-		} elseif ( 'onepost' === getenv( 'BENCH_MODEL' ) && $translated-- > 0 ) {
+		} elseif ( bench_has_variants() && $translated-- > 0 ) {
 			$out .= '<!-- wp:bench/variants {"source":"en_US"} -->';
 			foreach ( $locales as $l ) {
 				$out .= '<!-- wp:paragraph {"lang":"' . $l . '"} --><p lang="' . $l . '">' . $text . '</p><!-- /wp:paragraph -->';
@@ -696,11 +718,18 @@ function bench_insert( $locale, $content = 'Benchmark content' ) {
 			$postarr['meta_input'] = array( '_post_locale' => $locale );
 			return wp_insert_post( $postarr );
 		case 'onepost':
+		case 'hybrid':
+		case 'hybridindex':
 			if ( ! has_blocks( $content ) ) {
 				$postarr['post_content'] = '<!-- wp:bench/variants {"source":"' . $locale . '"} --><!-- wp:paragraph {"lang":"' . $locale . '"} --><p lang="' . $locale . '">' . $content . '</p><!-- /wp:paragraph --><!-- /wp:bench/variants -->';
 			}
 			$id                      = wp_insert_post( $postarr );
-			bench_onepost_index( $id, parse_blocks( $postarr['post_content'] ) );
+			if ( 'onepost' === getenv( 'BENCH_MODEL' ) ) {
+				bench_onepost_index( $id, parse_blocks( $postarr['post_content'] ) );
+			} else {
+				update_post_meta( $id, '_source_locale', $locale );
+				bench_index_write( get_post( $id ), $locale, get_post( $id )->post_name );
+			}
 			return $id;
 		case 'inline':
 			$postarr['post_title']   = bench_inline_join( array( $locale => $postarr['post_title'] ) );
@@ -713,7 +742,7 @@ function bench_insert( $locale, $content = 'Benchmark content' ) {
 			// Which language the core fields are in.
 			$postarr['meta_input'] = array( '_source_locale' => $locale );
 			$id                    = wp_insert_post( $postarr );
-			bench_json_index( get_post( $id ), $locale, get_post( $id )->post_name );
+			bench_index_write( get_post( $id ), $locale, get_post( $id )->post_name );
 			return $id;
 		case 'taxonomy':
 			$id = wp_insert_post( $postarr );
@@ -745,7 +774,7 @@ function bench_create_translation( $source, $locale ) {
 
 	$src = get_post( $source );
 
-	if ( 'onepost' === getenv( 'BENCH_MODEL' ) ) {
+	if ( bench_has_variants() ) {
 		// Every container gets a copy of its source variant, in the new language.
 		$blocks = parse_blocks( $src->post_content );
 		foreach ( $blocks as &$block ) {
@@ -766,7 +795,11 @@ function bench_create_translation( $source, $locale ) {
 		}
 		update_post_meta( $id, "_title_$locale", wp_slash( $src->post_title ) );
 		update_post_meta( $id, "_slug_$locale", $src->post_name . '-' . strtolower( $locale ) );
-		bench_onepost_index( $id, $blocks );
+		if ( 'onepost' === getenv( 'BENCH_MODEL' ) ) {
+			bench_onepost_index( $id, $blocks );
+		} else {
+			bench_index_write( $src, $locale, $src->post_name . '-' . strtolower( $locale ) );
+		}
 		return $id;
 	}
 
@@ -794,7 +827,7 @@ function bench_create_translation( $source, $locale ) {
 				),
 				$locale
 			);
-			bench_json_index( $src, $locale, $slug );
+			bench_index_write( $src, $locale, $slug );
 		}
 		// Hooks, modified date and caches, as any other edit.
 		return wp_update_post( $update, true );
